@@ -53,6 +53,8 @@ namespace
     constexpr UINT kNewFrameMessage = WM_APP + 11;
     constexpr UINT kRefreshMaskMessage = WM_APP + 12;
     constexpr UINT kErrorMessage = WM_APP + 13;
+    constexpr UINT_PTR kCaptureRestartTimerId = 0xF061;
+    constexpr UINT kCaptureRestartDelayMs = 1800;
     constexpr UINT kHotkeyToggle = 1;
     constexpr UINT kHotkeyExit = 2;
     constexpr UINT kHotkeyIncreaseBlur = 3;
@@ -712,19 +714,42 @@ namespace
                 self->m_capture.reset();
                 self->UpdateTrayTip(L"FocusGlass - stopped after capture error");
                 return 0;
+            case WM_POWERBROADCAST:
+                if (wParam == PBT_APMSUSPEND)
+                {
+                    self->HandleSystemSuspend();
+                    return TRUE;
+                }
+                if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)
+                {
+                    self->ScheduleCaptureRestart();
+                    return TRUE;
+                }
+                break;
+            case WM_TIMER:
+                if (wParam == kCaptureRestartTimerId)
+                {
+                    KillTimer(hwnd, kCaptureRestartTimerId);
+                    self->RestoreAfterSystemChange();
+                    return 0;
+                }
+                break;
             case WM_DISPLAYCHANGE:
-                // The capture surface is tied to the original monitor topology.
-                // Invalidate cached geometry and require a restart for a safe reinitialization.
+            {
+                // Sleep/resume and monitor topology changes can invalidate WGC/D3D resources.
+                // Keep the process and tray icon alive, then rebuild after Windows settles.
+                const bool shouldRestore = self->m_enabled || self->m_restoreAfterSystemChange;
+                self->m_restoreAfterSystemChange = shouldRestore;
+                self->StopGraphicsResources();
                 self->m_layoutDirty = true;
                 self->m_cachedForegroundWindow = nullptr;
-                self->HideOverlay();
-                self->m_enabled = false;
-                self->m_compositor.reset();
-                if (self->m_capture) self->m_capture->Stop();
-                self->m_capture.reset();
-                Log(L"Display configuration changed. Restart FocusGlass to reinitialize capture safely.");
-                self->UpdateTrayTip(L"FocusGlass - restart required after display change");
+                Log(L"Display configuration changed. Capture resources released.");
+                if (shouldRestore)
+                    self->ScheduleCaptureRestart();
+                else
+                    self->UpdateTrayTip(L"FocusGlass - paused after display change");
                 return 0;
+            }
             case WM_DESTROY:
                 PostQuitMessage(0);
                 return 0;
@@ -887,6 +912,57 @@ namespace
             Shell_NotifyIconW(NIM_MODIFY, &notification);
         }
 
+        void StopGraphicsResources() noexcept
+        {
+            m_enabled = false;
+            HideOverlay();
+            m_compositor.reset();
+            if (m_capture) m_capture->Stop();
+            m_capture.reset();
+        }
+
+        void HandleSystemSuspend() noexcept
+        {
+            m_restoreAfterSystemChange = m_enabled || m_restoreAfterSystemChange;
+            StopGraphicsResources();
+            Log(m_restoreAfterSystemChange
+                ? L"System is suspending. GPU capture resources released; automatic recovery is armed."
+                : L"System is suspending while FocusGlass is paused.");
+            UpdateTrayTip(m_restoreAfterSystemChange
+                ? L"FocusGlass - suspended; will restore after resume"
+                : L"FocusGlass - paused");
+        }
+
+        void ScheduleCaptureRestart()
+        {
+            if (!m_restoreAfterSystemChange)
+                return;
+
+            if (SetTimer(m_host, kCaptureRestartTimerId, kCaptureRestartDelayMs, nullptr) == 0)
+            {
+                const DWORD error = GetLastError();
+                Log(L"Could not schedule automatic capture recovery (Win32 error " +
+                    std::to_wstring(error) + L").");
+                UpdateTrayTip(L"FocusGlass - automatic recovery failed; use Ctrl+Alt+B");
+                return;
+            }
+
+            Log(L"Automatic capture recovery scheduled after system resume/display change.");
+            UpdateTrayTip(L"FocusGlass - restoring after system change");
+        }
+
+        void RestoreAfterSystemChange()
+        {
+            if (!m_restoreAfterSystemChange)
+                return;
+
+            m_restoreAfterSystemChange = false;
+            Log(L"Reinitializing monitor capture and GPU compositor after system resume/display change.");
+            Toggle();
+            if (m_enabled)
+                Log(L"FocusGlass automatically recovered after system resume/display change.");
+        }
+
         void Toggle()
         {
             if (m_enabled)
@@ -902,6 +978,10 @@ namespace
 
             try
             {
+                // A manual resume also cancels any pending automatic restart.
+                KillTimer(m_host, kCaptureRestartTimerId);
+                m_restoreAfterSystemChange = false;
+                m_monitor = GetPrimaryMonitor();
                 m_layoutDirty = true;
                 m_cachedForegroundWindow = nullptr;
                 m_capture = std::make_shared<CaptureEngine>(m_host);
@@ -1068,6 +1148,7 @@ namespace
         bool m_enabled{ false };
         bool m_shutdown{ false };
         bool m_exitRequested{ false };
+        bool m_restoreAfterSystemChange{ false };
         std::shared_ptr<std::atomic<int>> m_blurLevel{
             std::make_shared<std::atomic<int>>(kInitialBlurLevel) };
         std::shared_ptr<CaptureEngine> m_capture;
