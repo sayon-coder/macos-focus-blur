@@ -1,5 +1,8 @@
 #include <windows.h>
 #include <windowsx.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include "BuildInfo.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -16,6 +19,7 @@
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <winrt/Windows.Data.Json.h>
 
 #include <algorithm>
 #include <array>
@@ -31,6 +35,7 @@
 #include <mutex>
 #include <string>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "d3d11.lib")
@@ -40,6 +45,8 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 namespace
 {
@@ -53,8 +60,12 @@ namespace
     constexpr UINT kNewFrameMessage = WM_APP + 11;
     constexpr UINT kRefreshMaskMessage = WM_APP + 12;
     constexpr UINT kErrorMessage = WM_APP + 13;
+    constexpr UINT kUpdateReadyMessage = WM_APP + 14;
     constexpr UINT_PTR kCaptureRestartTimerId = 0xF061;
+    constexpr UINT_PTR kUpdateCheckTimerId = 0xF062;
     constexpr UINT kCaptureRestartDelayMs = 1800;
+    constexpr UINT kUpdateCheckInitialDelayMs = 20000;
+    constexpr UINT kUpdateCheckIntervalMs = 6U * 60U * 60U * 1000U;
     constexpr UINT kHotkeyToggle = 1;
     constexpr UINT kHotkeyExit = 2;
     constexpr UINT kHotkeyIncreaseBlur = 3;
@@ -64,6 +75,8 @@ namespace
     constexpr UINT kMenuIncreaseBlur = 1003;
     constexpr UINT kMenuDecreaseBlur = 1004;
     constexpr UINT kMenuStartup = 1005;
+    constexpr UINT kMenuCheckUpdates = 1006;
+    constexpr UINT kMenuInstallUpdate = 1007;
     constexpr UINT kWdaExcludeFromCapture = 0x00000011;
     constexpr int kTopSafeAreaPx = 30;       // Keeps the user's macOS-style top bar clear.
     constexpr int kMinBlurLevel = 1;
@@ -73,6 +86,12 @@ namespace
     HWND g_hostWindow = nullptr;
     HWND g_overlayWindow = nullptr;
     std::atomic<bool> g_refreshMessagePending{ false };
+    std::mutex g_logMutex;
+
+    constexpr wchar_t kLatestReleaseApiUrl[] =
+        L"https://api.github.com/repos/sayon-coder/macos-focus-blur/releases/latest";
+    constexpr wchar_t kReleaseAssetPrefix[] =
+        L"https://github.com/sayon-coder/macos-focus-blur/releases/download/";
     constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\FocusGlass.SingleInstance.v1";
 
     std::filesystem::path LogPath()
@@ -92,6 +111,7 @@ namespace
     {
         try
         {
+            std::lock_guard<std::mutex> lock(g_logMutex);
             const auto path = LogPath();
             std::filesystem::create_directories(path.parent_path());
             std::wofstream stream(path, std::ios::app);
@@ -106,6 +126,323 @@ namespace
         }
         catch (...) { }
     }
+
+
+    std::vector<std::uint8_t> HttpGetBytes(const std::wstring& url)
+    {
+        URL_COMPONENTS parts{ sizeof(parts) };
+        parts.dwSchemeLength = static_cast<DWORD>(-1);
+        parts.dwHostNameLength = static_cast<DWORD>(-1);
+        parts.dwUrlPathLength = static_cast<DWORD>(-1);
+        parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+
+        if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) ||
+            parts.nScheme != INTERNET_SCHEME_HTTPS)
+            throw std::runtime_error("The update URL is invalid or is not HTTPS.");
+
+        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring objectName(parts.lpszUrlPath, parts.dwUrlPathLength);
+        if (parts.dwExtraInfoLength)
+            objectName.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+
+        HINTERNET session = WinHttpOpen(L"FocusGlass-Updater/1.0",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session)
+            throw std::runtime_error("WinHTTP could not initialize the update connection.");
+
+        HINTERNET connection = nullptr;
+        HINTERNET request = nullptr;
+        try
+        {
+            WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+            connection = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
+            if (!connection)
+                throw std::runtime_error("WinHTTP could not connect to the update server.");
+
+            const DWORD flags = WINHTTP_FLAG_SECURE;
+            request = WinHttpOpenRequest(connection, L"GET", objectName.c_str(),
+                nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+            if (!request)
+                throw std::runtime_error("WinHTTP could not create the update request.");
+
+            WinHttpAddRequestHeaders(request,
+                L"Accept: application/vnd.github+json\r\n",
+                static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
+
+            if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                !WinHttpReceiveResponse(request, nullptr))
+                throw std::runtime_error("The update server request failed.");
+
+            DWORD status = 0;
+            DWORD statusSize = sizeof(status);
+            if (!WinHttpQueryHeaders(request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                WINHTTP_NO_HEADER_INDEX) || status != 200)
+                throw std::runtime_error("The update server returned HTTP status " +
+                    std::to_string(status) + ".");
+
+            std::vector<std::uint8_t> bytes;
+            for (;;)
+            {
+                DWORD available = 0;
+                if (!WinHttpQueryDataAvailable(request, &available))
+                    throw std::runtime_error("Could not read the update response.");
+
+                if (available == 0)
+                    break;
+
+                if (bytes.size() + available > 128ULL * 1024ULL * 1024ULL)
+                    throw std::runtime_error("The update download exceeded the 128 MB safety limit.");
+
+                const size_t oldSize = bytes.size();
+                bytes.resize(oldSize + available);
+                DWORD received = 0;
+                if (!WinHttpReadData(request, bytes.data() + oldSize, available, &received))
+                    throw std::runtime_error("The update download was interrupted.");
+                bytes.resize(oldSize + received);
+                if (received == 0)
+                    break;
+            }
+
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connection);
+            WinHttpCloseHandle(session);
+            return bytes;
+        }
+        catch (...)
+        {
+            if (request) WinHttpCloseHandle(request);
+            if (connection) WinHttpCloseHandle(connection);
+            WinHttpCloseHandle(session);
+            throw;
+        }
+    }
+
+    std::wstring Utf8ToWide(const std::vector<std::uint8_t>& bytes)
+    {
+        if (bytes.empty())
+            return {};
+
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            reinterpret_cast<const char*>(bytes.data()),
+            static_cast<int>(bytes.size()), nullptr, 0);
+        if (length <= 0)
+            throw std::runtime_error("The update metadata was not valid UTF-8.");
+
+        std::wstring result(static_cast<size_t>(length), L'\0');
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            reinterpret_cast<const char*>(bytes.data()),
+            static_cast<int>(bytes.size()), result.data(), length))
+            throw std::runtime_error("Could not decode the update metadata.");
+        return result;
+    }
+
+    std::wstring Sha256Hex(const std::vector<std::uint8_t>& bytes)
+    {
+        BCRYPT_ALG_HANDLE algorithm = nullptr;
+        BCRYPT_HASH_HANDLE hash = nullptr;
+        std::vector<UCHAR> hashObject;
+        std::vector<UCHAR> digest;
+
+        auto cleanup = [&]()
+        {
+            if (hash) BCryptDestroyHash(hash);
+            if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+        };
+
+        try
+        {
+            if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+                throw std::runtime_error("Windows could not initialize SHA-256 verification.");
+
+            DWORD objectLength = 0;
+            DWORD digestLength = 0;
+            DWORD returned = 0;
+            if (BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
+                reinterpret_cast<PUCHAR>(&objectLength), sizeof(objectLength), &returned, 0) < 0 ||
+                BCryptGetProperty(algorithm, BCRYPT_HASH_LENGTH,
+                reinterpret_cast<PUCHAR>(&digestLength), sizeof(digestLength), &returned, 0) < 0)
+                throw std::runtime_error("Could not read SHA-256 provider properties.");
+
+            hashObject.resize(objectLength);
+            digest.resize(digestLength);
+            if (BCryptCreateHash(algorithm, &hash, hashObject.data(), objectLength,
+                nullptr, 0, 0) < 0)
+                throw std::runtime_error("Could not create the SHA-256 verification context.");
+
+            size_t offset = 0;
+            while (offset < bytes.size())
+            {
+                const ULONG chunk = static_cast<ULONG>(
+                    std::min<size_t>(bytes.size() - offset, 1024U * 1024U));
+                if (BCryptHashData(hash,
+                    const_cast<PUCHAR>(bytes.data() + offset), chunk, 0) < 0)
+                    throw std::runtime_error("Could not calculate the update checksum.");
+                offset += chunk;
+            }
+
+            if (BCryptFinishHash(hash, digest.data(), digestLength, 0) < 0)
+                throw std::runtime_error("Could not finish the update checksum.");
+
+            static constexpr wchar_t digits[] = L"0123456789abcdef";
+            std::wstring result;
+            result.reserve(digest.size() * 2);
+            for (UCHAR value : digest)
+            {
+                result.push_back(digits[(value >> 4) & 0x0F]);
+                result.push_back(digits[value & 0x0F]);
+            }
+            cleanup();
+            return result;
+        }
+        catch (...)
+        {
+            cleanup();
+            throw;
+        }
+    }
+
+    std::filesystem::path UpdateDirectory()
+    {
+        return LogPath().parent_path() / L"Updates";
+    }
+
+    std::filesystem::path StagedUpdatePath()
+    {
+        return UpdateDirectory() / L"FocusGlass.update.exe";
+    }
+
+    std::filesystem::path UpdateMarkerPath()
+    {
+        return UpdateDirectory() / L"pending-build.txt";
+    }
+
+    struct UpdateCheckResult
+    {
+        bool available{ false };
+        std::wstring tag;
+    };
+
+    UpdateCheckResult CheckAndStageUpdate()
+    {
+        using namespace winrt::Windows::Data::Json;
+
+        const auto releaseBytes = HttpGetBytes(kLatestReleaseApiUrl);
+        const auto release = JsonObject::Parse(Utf8ToWide(releaseBytes));
+        const std::wstring latestTag = release.GetNamedString(L"tag_name").c_str();
+        if (latestTag.empty() || latestTag.rfind(L"build-", 0) != 0)
+            throw std::runtime_error("The latest GitHub release does not have a recognized FocusGlass build tag.");
+
+        if (latestTag == FOCUSGLASS_BUILD_TAG)
+            return {};
+
+        std::wstring downloadUrl;
+        std::wstring expectedDigest;
+        const auto assets = release.GetNamedArray(L"assets");
+        for (const auto& value : assets)
+        {
+            const auto asset = value.GetObject();
+            if (asset.GetNamedString(L"name").c_str() == std::wstring(L"FocusGlass.exe"))
+            {
+                downloadUrl = asset.GetNamedString(L"browser_download_url").c_str();
+                expectedDigest = asset.GetNamedString(L"digest", L"").c_str();
+                break;
+            }
+        }
+
+        if (downloadUrl.empty() ||
+            downloadUrl.rfind(kReleaseAssetPrefix, 0) != 0 ||
+            expectedDigest.rfind(L"sha256:", 0) != 0 ||
+            expectedDigest.size() != 71)
+            throw std::runtime_error("The latest release is missing a trusted executable asset or SHA-256 digest.");
+
+        const auto updateDir = UpdateDirectory();
+        std::filesystem::create_directories(updateDir);
+        const auto stagedPath = StagedUpdatePath();
+        const auto markerPath = UpdateMarkerPath();
+        const std::string tagBytes(latestTag.begin(), latestTag.end());
+
+        std::string stagedTag;
+        {
+            std::ifstream marker(markerPath, std::ios::binary);
+            if (marker)
+                std::getline(marker, stagedTag);
+        }
+
+        if (stagedTag == tagBytes && std::filesystem::exists(stagedPath))
+            return { true, latestTag };
+
+        const auto exeBytes = HttpGetBytes(downloadUrl);
+        if (exeBytes.empty())
+            throw std::runtime_error("The update server returned an empty executable.");
+
+        std::wstring expectedHex = expectedDigest.substr(7);
+        std::transform(expectedHex.begin(), expectedHex.end(), expectedHex.begin(), towlower);
+        const std::wstring actualHex = Sha256Hex(exeBytes);
+        if (actualHex != expectedHex)
+            throw std::runtime_error("The downloaded executable failed SHA-256 verification. It was not installed.");
+
+        const auto temporaryPath = std::filesystem::path(stagedPath.wstring() + L".download");
+        {
+            std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
+            if (!output)
+                throw std::runtime_error("Could not create the temporary update file.");
+            output.write(reinterpret_cast<const char*>(exeBytes.data()),
+                static_cast<std::streamsize>(exeBytes.size()));
+            if (!output)
+                throw std::runtime_error("Could not write the downloaded update.");
+        }
+
+        if (!MoveFileExW(temporaryPath.c_str(), stagedPath.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            const DWORD error = GetLastError();
+            DeleteFileW(temporaryPath.c_str());
+            throw std::runtime_error("Could not stage the update (Windows error " +
+                std::to_string(error) + ").");
+        }
+
+        {
+            std::ofstream marker(markerPath, std::ios::binary | std::ios::trunc);
+            if (!marker)
+                throw std::runtime_error("Could not record the staged update version.");
+            marker.write(tagBytes.data(), static_cast<std::streamsize>(tagBytes.size()));
+        }
+
+        Log(L"Downloaded and SHA-256-verified FocusGlass update " + latestTag + L".");
+        return { true, latestTag };
+    }
+
+    std::wstring QuoteCommandLineArgument(const std::wstring& value)
+    {
+        std::wstring quoted = L"\"";
+        size_t backslashes = 0;
+        for (wchar_t ch : value)
+        {
+            if (ch == L'\\')
+            {
+                ++backslashes;
+                continue;
+            }
+            if (ch == L'"')
+            {
+                quoted.append(backslashes * 2 + 1, L'\\');
+                quoted.push_back(L'"');
+                backslashes = 0;
+                continue;
+            }
+            quoted.append(backslashes, L'\\');
+            backslashes = 0;
+            quoted.push_back(ch);
+        }
+        quoted.append(backslashes * 2, L'\\');
+        quoted.push_back(L'"');
+        return quoted;
+    }
+
 
     bool RegisterAppHotKey(HWND window, UINT id, UINT modifiers, UINT virtualKey,
         const wchar_t* description)
@@ -628,6 +965,8 @@ namespace
                 m_capture->Device(), m_capture->Context(), m_overlay,
                 m_monitor.width, m_monitor.height);
             AddTrayIcon();
+            if (!SetTimer(m_host, kUpdateCheckTimerId, kUpdateCheckInitialDelayMs, nullptr))
+                Log(L"Could not schedule the automatic update check.");
             m_enabled = true;
             ShowOverlay();
             Log(L"FocusGlass v1.0.0 started. GPU Gaussian blur and DirectComposition are active; blur level defaults to 1/5.");
@@ -692,11 +1031,32 @@ namespace
                 else if (LOWORD(wParam) == kMenuIncreaseBlur) self->AdjustBlur(+1);
                 else if (LOWORD(wParam) == kMenuDecreaseBlur) self->AdjustBlur(-1);
                 else if (LOWORD(wParam) == kMenuStartup) self->ToggleStartupSetting();
+                else if (LOWORD(wParam) == kMenuCheckUpdates) self->StartUpdateCheck();
+                else if (LOWORD(wParam) == kMenuInstallUpdate) self->InstallUpdateAndRestart();
                 return 0;
             case kTrayMessage:
                 if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) self->ShowTrayMenu();
                 else if (lParam == WM_LBUTTONUP) self->Toggle();
                 return 0;
+            case kUpdateReadyMessage:
+            {
+                self->m_updateAvailable = true;
+                std::wstring updateTag;
+                {
+                    std::lock_guard<std::mutex> lock(self->m_updateStateMutex);
+                    updateTag = self->m_pendingUpdateTag;
+                }
+                self->UpdateTrayTip(L"FocusGlass update ready - install from its menu");
+                self->ShowBlurNotification(L"A FocusGlass update is ready to install.");
+                const std::wstring prompt =
+                    L"A new FocusGlass build is ready (" + updateTag +
+                    L").\n\nInstall it now and restart FocusGlass?\n\n"
+                    L"The current executable will be backed up before replacement.";
+                if (MessageBoxW(hwnd, prompt.c_str(), L"FocusGlass update available",
+                    MB_ICONINFORMATION | MB_YESNO | MB_DEFBUTTON1) == IDYES)
+                    self->InstallUpdateAndRestart();
+                return 0;
+            }
             case kNewFrameMessage:
                 if (self->m_capture) self->m_capture->ClearFrameMessagePending();
                 self->RenderLatest();
@@ -731,6 +1091,12 @@ namespace
                 {
                     KillTimer(hwnd, kCaptureRestartTimerId);
                     self->RestoreAfterSystemChange();
+                    return 0;
+                }
+                if (wParam == kUpdateCheckTimerId)
+                {
+                    SetTimer(hwnd, kUpdateCheckTimerId, kUpdateCheckIntervalMs, nullptr);
+                    self->StartUpdateCheck();
                     return 0;
                 }
                 break;
@@ -838,12 +1204,199 @@ namespace
             const UINT startupFlags = MF_STRING | (IsStartupShortcutEnabled() ? MF_CHECKED : 0);
             AppendMenuW(menu, startupFlags, kMenuStartup, L"Start with Windows");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, kMenuCheckUpdates, L"Check for updates");
+            AppendMenuW(menu, m_updateAvailable ? MF_STRING : (MF_STRING | MF_GRAYED),
+                kMenuInstallUpdate, L"Install update and restart");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit FocusGlass");
             HideOverlay();
             SetForegroundWindow(m_host);
             TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, point.x, point.y, 0, m_host, nullptr);
             DestroyMenu(menu);
             if (m_enabled && !m_exitRequested) ShowOverlay();
+        }
+
+
+        void StartUpdateCheck()
+        {
+            if (m_updateAvailable)
+            {
+                ShowBlurNotification(L"A FocusGlass update is already downloaded. Install it from the menu.");
+                return;
+            }
+
+            bool expected = false;
+            if (!m_updateCheckRunning.compare_exchange_strong(expected, true))
+            {
+                ShowBlurNotification(L"FocusGlass is already checking for updates.");
+                return;
+            }
+
+            if (m_updateThread.joinable())
+                m_updateThread.join();
+
+            const HWND host = m_host;
+            m_updateThread = std::thread([this, host]()
+            {
+                bool apartmentInitialized = false;
+                try
+                {
+                    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                    apartmentInitialized = true;
+                    const auto result = CheckAndStageUpdate();
+                    winrt::uninit_apartment();
+                    apartmentInitialized = false;
+
+                    if (result.available)
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(m_updateStateMutex);
+                            m_pendingUpdateTag = result.tag;
+                        }
+                        if (!PostMessageW(host, kUpdateReadyMessage, 0, 0))
+                            Log(L"An update was staged, but the application window could not be notified.");
+                    }
+                    else
+                    {
+                        Log(L"FocusGlass is up to date (build " + std::wstring(FOCUSGLASS_BUILD_TAG) + L").");
+                    }
+                }
+                catch (const winrt::hresult_error& error)
+                {
+                    if (apartmentInitialized) winrt::uninit_apartment();
+                    Log(std::wstring(L"Update check failed: ") + error.message().c_str());
+                }
+                catch (const std::exception& error)
+                {
+                    if (apartmentInitialized) winrt::uninit_apartment();
+                    Log(std::wstring(L"Update check failed: ") + winrt::to_hstring(error.what()).c_str());
+                }
+                catch (...)
+                {
+                    if (apartmentInitialized) winrt::uninit_apartment();
+                    Log(L"Update check failed with an unknown error.");
+                }
+                m_updateCheckRunning.store(false);
+            });
+        }
+
+        void InstallUpdateAndRestart()
+        {
+            if (!m_updateAvailable)
+                return;
+
+            try
+            {
+                const auto stagedPath = StagedUpdatePath();
+                if (!std::filesystem::exists(stagedPath))
+                    throw std::runtime_error("The staged update file is missing. Check for updates again.");
+
+                const auto targetPath = GetCurrentExecutablePath();
+                const auto scriptPath = UpdateDirectory() / L"apply-update.ps1";
+                std::filesystem::create_directories(scriptPath.parent_path());
+
+                static constexpr char script[] = R"POWERSHELL(
+param(
+    [Parameter(Mandatory=$true)][int]$ParentPid,
+    [Parameter(Mandatory=$true)][string]$StagedPath,
+    [Parameter(Mandatory=$true)][string]$TargetPath,
+    [Parameter(Mandatory=$true)][string]$LogPath
+)
+$ErrorActionPreference = 'Stop'
+try {
+    $deadline = (Get-Date).AddSeconds(120)
+    while (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
+        if ((Get-Date) -gt $deadline) { throw 'Timed out waiting for FocusGlass to exit.' }
+        Start-Sleep -Milliseconds 250
+    }
+    Start-Sleep -Milliseconds 500
+
+    if (-not (Test-Path -LiteralPath $StagedPath -PathType Leaf)) { throw 'Staged update file was not found.' }
+    if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) { throw 'Current FocusGlass executable was not found.' }
+
+    $backupPath = "$TargetPath.previous"
+    if (Test-Path -LiteralPath $backupPath) { Remove-Item -LiteralPath $backupPath -Force }
+    Move-Item -LiteralPath $TargetPath -Destination $backupPath -Force
+    try {
+        Move-Item -LiteralPath $StagedPath -Destination $TargetPath -Force
+        $newProcess = Start-Process -FilePath $TargetPath -PassThru
+        Start-Sleep -Seconds 3
+        $newProcess.Refresh()
+        if ($newProcess.HasExited) { throw 'The updated FocusGlass process exited during startup.' }
+        Remove-Item -LiteralPath $backupPath -Force
+        Add-Content -LiteralPath $LogPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Update installed and restarted successfully."
+    }
+    catch {
+        if (Test-Path -LiteralPath $TargetPath) { Remove-Item -LiteralPath $TargetPath -Force }
+        if (Test-Path -LiteralPath $backupPath) { Move-Item -LiteralPath $backupPath -Destination $TargetPath -Force }
+        throw
+    }
+}
+catch {
+    try {
+        Add-Content -LiteralPath $LogPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Automatic update installation failed: $($_.Exception.Message)"
+    } catch {}
+}
+)POWERSHELL";
+
+                {
+                    std::ofstream output(scriptPath, std::ios::binary | std::ios::trunc);
+                    if (!output)
+                        throw std::runtime_error("Could not create the update installer script.");
+                    output.write(script, static_cast<std::streamsize>(sizeof(script) - 1));
+                    if (!output)
+                        throw std::runtime_error("Could not write the update installer script.");
+                }
+
+                wchar_t systemDirectory[MAX_PATH]{};
+                const UINT systemLength = GetSystemDirectoryW(systemDirectory, ARRAYSIZE(systemDirectory));
+                if (systemLength == 0 || systemLength >= ARRAYSIZE(systemDirectory))
+                    throw std::runtime_error("Could not locate Windows PowerShell.");
+
+                const auto powershellPath = std::filesystem::path(systemDirectory) /
+                    L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+                if (!std::filesystem::exists(powershellPath))
+                    throw std::runtime_error("Windows PowerShell 5.1 was not found.");
+
+                const auto logPath = LogPath();
+                std::wstring commandLine =
+                    QuoteCommandLineArgument(powershellPath.wstring()) +
+                    L" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
+                    QuoteCommandLineArgument(scriptPath.wstring()) +
+                    L" -ParentPid " + std::to_wstring(GetCurrentProcessId()) +
+                    L" -StagedPath " + QuoteCommandLineArgument(stagedPath.wstring()) +
+                    L" -TargetPath " + QuoteCommandLineArgument(targetPath.wstring()) +
+                    L" -LogPath " + QuoteCommandLineArgument(logPath.wstring());
+
+                std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+                mutableCommand.push_back(L'\0');
+
+                STARTUPINFOW startup{};
+                startup.cb = sizeof(startup);
+                startup.dwFlags = STARTF_USESHOWWINDOW;
+                startup.wShowWindow = SW_HIDE;
+                PROCESS_INFORMATION process{};
+                if (!CreateProcessW(powershellPath.c_str(), mutableCommand.data(),
+                    nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                    nullptr, targetPath.parent_path().c_str(), &startup, &process))
+                {
+                    const DWORD error = GetLastError();
+                    throw std::runtime_error("Could not launch the update installer (Windows error " +
+                        std::to_string(error) + ").");
+                }
+
+                CloseHandle(process.hThread);
+                CloseHandle(process.hProcess);
+                Log(L"Launching the update installer. FocusGlass will restart with the new build.");
+                m_exitRequested = true;
+                DestroyWindow(m_host);
+            }
+            catch (const std::exception& error)
+            {
+                const auto message = winrt::to_hstring(error.what());
+                Log(std::wstring(L"Could not install update: ") + message.c_str());
+                MessageBoxW(m_host, message.c_str(), L"FocusGlass update", MB_ICONERROR | MB_OK);
+            }
         }
 
         void ToggleStartupSetting()
@@ -1111,6 +1664,13 @@ namespace
         {
             if (m_shutdown) return;
             m_shutdown = true;
+            if (m_host)
+            {
+                KillTimer(m_host, kCaptureRestartTimerId);
+                KillTimer(m_host, kUpdateCheckTimerId);
+            }
+            if (m_updateThread.joinable())
+                m_updateThread.join();
             m_compositor.reset();
             if (m_capture) m_capture->Stop();
             m_capture.reset();
@@ -1149,6 +1709,11 @@ namespace
         bool m_shutdown{ false };
         bool m_exitRequested{ false };
         bool m_restoreAfterSystemChange{ false };
+        bool m_updateAvailable{ false };
+        std::atomic<bool> m_updateCheckRunning{ false };
+        std::thread m_updateThread;
+        std::mutex m_updateStateMutex;
+        std::wstring m_pendingUpdateTag;
         std::shared_ptr<std::atomic<int>> m_blurLevel{
             std::make_shared<std::atomic<int>>(kInitialBlurLevel) };
         std::shared_ptr<CaptureEngine> m_capture;
