@@ -19,8 +19,6 @@
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.Data.Json.h>
 
 #include <algorithm>
 #include <array>
@@ -30,6 +28,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -222,6 +221,128 @@ namespace
         }
     }
 
+
+    std::wstring FindJsonStringField(const std::wstring& json,
+        const std::wstring& key, size_t searchFrom = 0)
+    {
+        const std::wstring property = L"\"" + key + L"\"";
+        size_t position = json.find(property, searchFrom);
+        if (position == std::wstring::npos)
+            return {};
+
+        position = json.find(L':', position + property.size());
+        if (position == std::wstring::npos)
+            return {};
+        ++position;
+
+        while (position < json.size() && iswspace(json[position]))
+            ++position;
+        if (position >= json.size() || json[position] != L'"')
+            return {};
+        ++position;
+
+        std::wstring value;
+        while (position < json.size())
+        {
+            const wchar_t ch = json[position++];
+            if (ch == L'"')
+                return value;
+
+            if (ch == L'\\')
+            {
+                if (position >= json.size())
+                    return {};
+                const wchar_t escaped = json[position++];
+                switch (escaped)
+                {
+                case L'"': value.push_back(L'"'); break;
+                case L'\\': value.push_back(L'\\'); break;
+                case L'/': value.push_back(L'/'); break;
+                case L'b': value.push_back(L'\b'); break;
+                case L'f': value.push_back(L'\f'); break;
+                case L'n': value.push_back(L'\n'); break;
+                case L'r': value.push_back(L'\r'); break;
+                case L't': value.push_back(L'\t'); break;
+                default: return {};
+                }
+            }
+            else
+            {
+                value.push_back(ch);
+            }
+        }
+        return {};
+    }
+
+    std::wstring FindReleaseExecutableAsset(const std::wstring& json,
+        std::wstring& digest)
+    {
+        const size_t assetsProperty = json.find(L"\"assets\"");
+        if (assetsProperty == std::wstring::npos)
+            return {};
+
+        const size_t arrayStart = json.find(L'[', assetsProperty);
+        if (arrayStart == std::wstring::npos)
+            return {};
+
+        size_t position = arrayStart + 1;
+        while (position < json.size())
+        {
+            while (position < json.size() &&
+                (iswspace(json[position]) || json[position] == L','))
+                ++position;
+
+            if (position >= json.size() || json[position] == L']')
+                break;
+            if (json[position] != L'{')
+                return {};
+
+            const size_t objectStart = position;
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (; position < json.size(); ++position)
+            {
+                const wchar_t ch = json[position];
+                if (inString)
+                {
+                    if (escaped)
+                        escaped = false;
+                    else if (ch == L'\\')
+                        escaped = true;
+                    else if (ch == L'"')
+                        inString = false;
+                    continue;
+                }
+
+                if (ch == L'"')
+                    inString = true;
+                else if (ch == L'{')
+                    ++depth;
+                else if (ch == L'}')
+                {
+                    --depth;
+                    if (depth == 0)
+                    {
+                        ++position;
+                        break;
+                    }
+                }
+            }
+
+            if (depth != 0)
+                return {};
+
+            const std::wstring asset = json.substr(objectStart, position - objectStart);
+            if (FindJsonStringField(asset, L"name") == L"FocusGlass.exe")
+            {
+                digest = FindJsonStringField(asset, L"digest");
+                return FindJsonStringField(asset, L"browser_download_url");
+            }
+        }
+        return {};
+    }
+
     std::wstring Utf8ToWide(const std::vector<std::uint8_t>& bytes)
     {
         if (bytes.empty())
@@ -329,30 +450,17 @@ namespace
 
     UpdateCheckResult CheckAndStageUpdate()
     {
-        using namespace winrt::Windows::Data::Json;
-
         const auto releaseBytes = HttpGetBytes(kLatestReleaseApiUrl);
-        const auto release = JsonObject::Parse(Utf8ToWide(releaseBytes));
-        const std::wstring latestTag = release.GetNamedString(L"tag_name").c_str();
+        const std::wstring releaseJson = Utf8ToWide(releaseBytes);
+        const std::wstring latestTag = FindJsonStringField(releaseJson, L"tag_name");
         if (latestTag.empty() || latestTag.rfind(L"build-", 0) != 0)
             throw std::runtime_error("The latest GitHub release does not have a recognized FocusGlass build tag.");
 
         if (latestTag == FOCUSGLASS_BUILD_TAG)
             return {};
 
-        std::wstring downloadUrl;
         std::wstring expectedDigest;
-        const auto assets = release.GetNamedArray(L"assets");
-        for (uint32_t index = 0; index < assets.Size(); ++index)
-        {
-            const auto asset = assets.GetAt(index).GetObject();
-            if (asset.GetNamedString(L"name").c_str() == std::wstring(L"FocusGlass.exe"))
-            {
-                downloadUrl = asset.GetNamedString(L"browser_download_url").c_str();
-                expectedDigest = asset.GetNamedString(L"digest", L"").c_str();
-                break;
-            }
-        }
+        const std::wstring downloadUrl = FindReleaseExecutableAsset(releaseJson, expectedDigest);
 
         if (downloadUrl.empty() ||
             downloadUrl.rfind(kReleaseAssetPrefix, 0) != 0 ||
@@ -1239,15 +1347,9 @@ namespace
             const HWND host = m_host;
             m_updateThread = std::thread([this, host]()
             {
-                bool apartmentInitialized = false;
                 try
                 {
-                    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-                    apartmentInitialized = true;
                     const auto result = CheckAndStageUpdate();
-                    winrt::uninit_apartment();
-                    apartmentInitialized = false;
-
                     if (result.available)
                     {
                         {
@@ -1262,19 +1364,12 @@ namespace
                         Log(L"FocusGlass is up to date (build " + std::wstring(FOCUSGLASS_BUILD_TAG) + L").");
                     }
                 }
-                catch (const winrt::hresult_error& error)
-                {
-                    if (apartmentInitialized) winrt::uninit_apartment();
-                    Log(std::wstring(L"Update check failed: ") + error.message().c_str());
-                }
                 catch (const std::exception& error)
                 {
-                    if (apartmentInitialized) winrt::uninit_apartment();
                     Log(std::wstring(L"Update check failed: ") + winrt::to_hstring(error.what()).c_str());
                 }
                 catch (...)
                 {
-                    if (apartmentInitialized) winrt::uninit_apartment();
                     Log(L"Update check failed with an unknown error.");
                 }
                 m_updateCheckRunning.store(false);
