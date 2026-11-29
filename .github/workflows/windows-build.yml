@@ -3,8 +3,24 @@ name: Windows x64 build and publish
 on:
   push:
     branches: [main]
+    paths:
+      - 'src/**'
+      - 'build.ps1'
+      - '*.sln'
+      - '*.vcxproj'
+      - '*.props'
+      - '*.targets'
+      - '.github/workflows/**'
   pull_request:
     branches: [main]
+    paths:
+      - 'src/**'
+      - 'build.ps1'
+      - '*.sln'
+      - '*.vcxproj'
+      - '*.props'
+      - '*.targets'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
