@@ -1,4 +1,4 @@
-name: Windows x64 build
+name: Windows x64 build and publish
 
 on:
   push:
@@ -7,12 +7,31 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-2022
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Stamp this executable with its source commit
+        shell: pwsh
+        run: |
+          $commit = "$env:GITHUB_SHA"
+          $short = $commit.Substring(0, 12)
+          $header = @"
+          #pragma once
+          #define FOCUSGLASS_BUILD_TAG L"build-$short"
+          #define FOCUSGLASS_BUILD_COMMIT L"$commit"
+          "@
+          [System.IO.File]::WriteAllText(
+            (Join-Path $env:GITHUB_WORKSPACE "src/BuildInfo.h"),
+            $header,
+            [System.Text.Encoding]::ASCII
+          )
 
       - name: Build FocusGlass Release x64
         shell: pwsh
@@ -20,9 +39,34 @@ jobs:
           Set-ExecutionPolicy -Scope Process Bypass -Force
           .\build.ps1
 
-      - name: Upload executable
-        uses: actions/upload-artifact@v4
+      - name: Generate executable checksum
+        shell: pwsh
+        run: |
+          $exe = "artifacts/x64/Release/FocusGlass.exe"
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  FocusGlass.exe" | Set-Content -LiteralPath "artifacts/x64/Release/FocusGlass.sha256" -Encoding ascii
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
         with:
           name: FocusGlass-v1.0.0-windows-x64
-          path: artifacts/x64/Release/FocusGlass.exe
+          path: |
+            artifacts/x64/Release/FocusGlass.exe
+            artifacts/x64/Release/FocusGlass.sha256
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release for automatic updates
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: build-${{ github.sha }}
+          name: FocusGlass build ${{ github.sha }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            artifacts/x64/Release/FocusGlass.exe
+            artifacts/x64/Release/FocusGlass.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
