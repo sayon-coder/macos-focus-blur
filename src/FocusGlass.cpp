@@ -342,9 +342,9 @@ namespace
         std::wstring downloadUrl;
         std::wstring expectedDigest;
         const auto assets = release.GetNamedArray(L"assets");
-        for (const auto& value : assets)
+        for (uint32_t index = 0; index < assets.Size(); ++index)
         {
-            const auto asset = value.GetObject();
+            const auto asset = assets.GetAt(index).GetObject();
             if (asset.GetNamedString(L"name").c_str() == std::wstring(L"FocusGlass.exe"))
             {
                 downloadUrl = asset.GetNamedString(L"browser_download_url").c_str();
