@@ -1,5 +1,9 @@
 name: Windows x64 build and publish
 
+concurrency:
+  group: focusglass-release-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main]
@@ -37,10 +41,9 @@ jobs:
         shell: pwsh
         run: |
           $commit = "$env:GITHUB_SHA"
-          $short = $commit.Substring(0, 12)
           $header = @"
           #pragma once
-          #define FOCUSGLASS_BUILD_TAG L"build-$short"
+          #define FOCUSGLASS_BUILD_TAG L"build-$commit"
           #define FOCUSGLASS_BUILD_COMMIT L"$commit"
           "@
           [System.IO.File]::WriteAllText(
