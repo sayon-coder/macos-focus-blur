@@ -128,7 +128,8 @@ namespace
     }
 
 
-    std::vector<std::uint8_t> HttpGetBytes(const std::wstring& url)
+    std::vector<std::uint8_t> HttpGetBytes(const std::wstring& url,
+        const wchar_t* acceptHeader)
     {
         URL_COMPONENTS parts{ sizeof(parts) };
         parts.dwSchemeLength = static_cast<DWORD>(-1);
@@ -166,9 +167,9 @@ namespace
             if (!request)
                 throw std::runtime_error("WinHTTP could not create the update request.");
 
-            WinHttpAddRequestHeaders(request,
-                L"Accept: application/vnd.github+json\r\n",
-                static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
+            if (!WinHttpAddRequestHeaders(request, acceptHeader,
+                static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD))
+                throw std::runtime_error("Could not configure the update request headers.");
 
             if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -450,7 +451,8 @@ namespace
 
     UpdateCheckResult CheckAndStageUpdate()
     {
-        const auto releaseBytes = HttpGetBytes(kLatestReleaseApiUrl);
+        const auto releaseBytes = HttpGetBytes(kLatestReleaseApiUrl,
+            L"Accept: application/vnd.github+json\r\n");
         const std::wstring releaseJson = Utf8ToWide(releaseBytes);
         const std::wstring latestTag = FindJsonStringField(releaseJson, L"tag_name");
         if (latestTag.empty() || latestTag.rfind(L"build-", 0) != 0)
@@ -484,7 +486,8 @@ namespace
         if (stagedTag == tagBytes && std::filesystem::exists(stagedPath))
             return { true, latestTag };
 
-        const auto exeBytes = HttpGetBytes(downloadUrl);
+        const auto exeBytes = HttpGetBytes(downloadUrl,
+            L"Accept: application/octet-stream\r\n");
         if (exeBytes.empty())
             throw std::runtime_error("The update server returned an empty executable.");
 
