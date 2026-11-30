@@ -1012,7 +1012,23 @@ namespace
 
         imagePath.resize(pathLength);
         const std::wstring executable = std::filesystem::path(imagePath).filename().wstring();
-        return _wcsicmp(executable.c_str(), L"ShellExperienceHost.exe") == 0 ||
+
+        wchar_t className[128]{};
+        GetClassNameW(hwnd, className, ARRAYSIZE(className));
+
+        // Windows 11 24H2 moved the Quick Settings / Control Center flyout
+        // from ShellExperienceHost.exe to ShellHost.exe. On current builds
+        // the top-level flyout is exposed as ControlCenterWindow.
+        const bool modernQuickSettings =
+            _wcsicmp(executable.c_str(), L"ShellHost.exe") == 0 &&
+            wcscmp(className, L"ControlCenterWindow") == 0;
+
+        // Earlier Windows 11 builds expose the flyout through the CoreWindow
+        // hosted by ShellExperienceHost. Keep the older shell surfaces too.
+        const bool legacyShellFlyout =
+            _wcsicmp(executable.c_str(), L"ShellExperienceHost.exe") == 0;
+
+        return modernQuickSettings || legacyShellFlyout ||
             _wcsicmp(executable.c_str(), L"StartMenuExperienceHost.exe") == 0 ||
             _wcsicmp(executable.c_str(), L"SearchHost.exe") == 0;
     }
