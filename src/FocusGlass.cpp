@@ -909,6 +909,75 @@ namespace
         std::vector<RECT> clearRegions;
     };
 
+
+    std::wstring FormatRectForLog(const RECT& rect)
+    {
+        return L"[" + std::to_wstring(rect.left) + L"," +
+            std::to_wstring(rect.top) + L"," +
+            std::to_wstring(rect.right) + L"," +
+            std::to_wstring(rect.bottom) + L"]";
+    }
+
+    std::wstring DescribeWindowForLog(HWND hwnd)
+    {
+        if (!hwnd)
+            return L"hwnd=null";
+
+        wchar_t className[128]{};
+        wchar_t title[256]{};
+        GetClassNameW(hwnd, className, ARRAYSIZE(className));
+        GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+
+        DWORD processId = 0;
+        GetWindowThreadProcessId(hwnd, &processId);
+        std::wstring imageName = L"<unavailable>";
+        if (processId != 0)
+        {
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+            if (process)
+            {
+                std::wstring imagePath(32768, L'\0');
+                DWORD pathLength = static_cast<DWORD>(imagePath.size());
+                if (QueryFullProcessImageNameW(process, 0, imagePath.data(), &pathLength) &&
+                    pathLength > 0)
+                {
+                    imagePath.resize(pathLength);
+                    imageName = std::filesystem::path(imagePath).filename().wstring();
+                }
+                CloseHandle(process);
+            }
+        }
+
+        RECT windowRect{};
+        const bool hasWindowRect = GetWindowRect(hwnd, &windowRect) != FALSE;
+        RECT extendedRect{};
+        const bool hasExtendedRect =
+            SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                &extendedRect, sizeof(extendedRect)));
+
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const HWND owner = GetWindow(hwnd, GW_OWNER);
+
+        std::wstring result =
+            L"hwnd=" + std::to_wstring(reinterpret_cast<UINT_PTR>(hwnd)) +
+            L" pid=" + std::to_wstring(processId) +
+            L" exe=" + imageName +
+            L" class=" + className +
+            L" title=\"" + title + L"\"" +
+            L" owner=" + std::to_wstring(reinterpret_cast<UINT_PTR>(owner)) +
+            L" style=" + std::to_wstring(static_cast<unsigned long long>(style)) +
+            L" exStyle=" + std::to_wstring(static_cast<unsigned long long>(exStyle));
+
+        result += hasWindowRect
+            ? L" windowRect=" + FormatRectForLog(windowRect)
+            : L" windowRect=<unavailable>";
+        result += hasExtendedRect
+            ? L" dwmRect=" + FormatRectForLog(extendedRect)
+            : L" dwmRect=<unavailable>";
+        return result;
+    }
+
     bool IsTransientForegroundSurface(HWND hwnd) noexcept
     {
         if (!hwnd)
@@ -963,10 +1032,32 @@ namespace
         const auto active = std::find_if(windows.begin(), windows.end(),
             [foreground](const TopLevelWindowRecord& window) { return window.hwnd == foreground; });
         if (active == windows.end())
+        {
+            Log(L"LAYOUT_DIAG active foreground HWND was not present in EnumWindows. " +
+                DescribeWindowForLog(foreground));
             return layout;
+        }
 
         const size_t activeIndex = static_cast<size_t>(std::distance(windows.begin(), active));
         layout.transientForeground = IsTransientForegroundSurface(foreground);
+        Log(std::wstring(L"LAYOUT_DIAG foreground transient=") +
+            (layout.transientForeground ? L"true " : L"false ") +
+            DescribeWindowForLog(foreground) +
+            L" foregroundRect=" + FormatRectForLog(foregroundRect) +
+            L" monitorRect=" + FormatRectForLog(monitor.bounds) +
+            L" candidates=" + std::to_wstring(windows.size()) +
+            L" activeIndex=" + std::to_wstring(activeIndex));
+
+        for (size_t index = 0; index < windows.size(); ++index)
+        {
+            const bool behind = index > activeIndex;
+            const bool intersects = RectanglesIntersect(foregroundRect, windows[index].bounds);
+            Log(L"LAYOUT_DIAG candidate index=" + std::to_wstring(index) +
+                (behind ? L" behind=true " : L" behind=false ") +
+                (intersects ? L" intersects=true " : L" intersects=false ") +
+                DescribeWindowForLog(windows[index].hwnd) +
+                L" enumRect=" + FormatRectForLog(windows[index].bounds));
+        }
 
         bool hasBackground = false;
         for (size_t index = activeIndex + 1; index < windows.size(); ++index)
@@ -1025,6 +1116,15 @@ namespace
         // Preserve the user's custom macOS-style menu bar near the top edge.
         layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
             monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+
+        Log(L"LAYOUT_DIAG result shouldBlur=true transient=" +
+            (layout.transientForeground ? std::wstring(L"true") : std::wstring(L"false")) +
+            L" clearRegionCount=" + std::to_wstring(layout.clearRegions.size()));
+        for (size_t index = 0; index < layout.clearRegions.size(); ++index)
+        {
+            Log(L"LAYOUT_DIAG clearRegion index=" + std::to_wstring(index) +
+                L" rect=" + FormatRectForLog(layout.clearRegions[index]));
+        }
         return layout;
     }
 
