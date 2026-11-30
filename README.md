@@ -51,7 +51,7 @@ The tray menu also includes **Start with Windows**. This creates or removes a sh
 
 1. Open the [latest GitHub Release](https://github.com/sayon-coder/macos-focus-blur/releases/latest).
 2. Download `FocusGlass.exe`.
-3. Put it in a stable, writable folder, for example `%LOCALAPPDATA%\\Programs\\FocusGlass`.
+3. Put it in a stable, writable folder, for example `%LOCALAPPDATA%\Programs\FocusGlass`.
 4. Run `FocusGlass.exe`.
 
 The standalone Release executable does not require Visual Studio Build Tools, MSVC, the Windows SDK, .NET, or a separately installed Visual C++ Redistributable. It does require a supported Windows version and its built-in graphics components.
@@ -99,13 +99,13 @@ No separate NuGet restore is required; the Windows SDK supplies the C++/WinRT he
 
    ```powershell
    Set-ExecutionPolicy -Scope Process Bypass -Force
-   .\\build.ps1
+   .\build.ps1
    ```
 
 5. The Release executable is written to:
 
    ```text
-   artifacts\\x64\\Release\\FocusGlass.exe
+   artifacts\x64\Release\FocusGlass.exe
    ```
 
 The build script locates Visual Studio 2022/MSBuild and selects an installed Windows SDK version that contains the C++/WinRT headers.
@@ -146,7 +146,7 @@ A failed build does not publish a release. Pull-request builds do not publish re
 Logs are written to:
 
 ```text
-%LOCALAPPDATA%\\FocusGlass\\FocusGlass.log
+%LOCALAPPDATA%\FocusGlass\FocusGlass.log
 ```
 
 **Privacy note:** The current diagnostic build logs foreground and candidate window process names, window titles, handles, and screen rectangles to diagnose shell-flyout geometry. Review the log and remove any sensitive window titles before sharing it publicly.
