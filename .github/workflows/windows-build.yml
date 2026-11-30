@@ -58,12 +58,34 @@ jobs:
           Set-ExecutionPolicy -Scope Process Bypass -Force
           .\build.ps1
 
-      - name: Generate executable checksum
+      - name: Determine package version
+        id: package-version
+        shell: pwsh
+        run: |
+          $version = "1.0.0.$env:GITHUB_RUN_NUMBER"
+          "version=$version" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+          Write-Host "FocusGlass package version: $version"
+
+      - name: Build per-user WinGet installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress --yes
+          $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $isccPath)) { throw "Inno Setup compiler (ISCC.exe) was not found." }
+          New-Item -ItemType Directory -Force -Path "artifacts/installer" | Out-Null
+          & $isccPath "/DAppVersion=${{ steps.package-version.outputs.version }}" "installer/FocusGlass.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
+          if (-not (Test-Path "artifacts/installer/FocusGlass-Setup.exe")) { throw "Inno Setup did not produce FocusGlass-Setup.exe." }
+
+      - name: Generate installer checksums
         shell: pwsh
         run: |
           $exe = "artifacts/x64/Release/FocusGlass.exe"
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  FocusGlass.exe" | Set-Content -LiteralPath "artifacts/x64/Release/FocusGlass.sha256" -Encoding ascii
+          $setup = "artifacts/installer/FocusGlass-Setup.exe"
+          $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  FocusGlass-Setup.exe" | Set-Content -LiteralPath "artifacts/installer/FocusGlass-Setup.sha256" -Encoding ascii
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -72,6 +94,8 @@ jobs:
           path: |
             artifacts/x64/Release/FocusGlass.exe
             artifacts/x64/Release/FocusGlass.sha256
+            artifacts/installer/FocusGlass-Setup.exe
+            artifacts/installer/FocusGlass-Setup.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -80,12 +104,25 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: build-${{ github.sha }}
-          name: FocusGlass build ${{ github.sha }}
+          name: ${{ steps.package-version.outputs.version }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           make_latest: true
           files: |
             artifacts/x64/Release/FocusGlass.exe
             artifacts/x64/Release/FocusGlass.sha256
+            artifacts/installer/FocusGlass-Setup.exe
+            artifacts/installer/FocusGlass-Setup.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish package update to WinGet
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.WINGET_PUBLISH_ENABLED == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: SayonCoder.FocusGlass
+          version: ${{ steps.package-version.outputs.version }}
+          release-tag: build-${{ github.sha }}
+          installers-regex: '^FocusGlass-Setup\.exe
+          fork-user: sayon-coder
+          token: ${{ secrets.WINGET_TOKEN }}
