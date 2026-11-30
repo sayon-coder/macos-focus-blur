@@ -120,7 +120,7 @@ jobs:
 
       - name: Publish package update to WinGet
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.WINGET_PUBLISH_ENABLED == 'true'
-        uses: vedantmgoyal9/winget-releaser@v2
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54
         with:
           identifier: SayonCoder.FocusGlass
           version: ${{ steps.package-version.outputs.version }}
