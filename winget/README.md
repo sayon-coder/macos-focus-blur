@@ -17,7 +17,7 @@ The first version must be submitted to and accepted by the Microsoft community r
 
 After the initial package version is merged:
 
-1. Create a **classic** GitHub Personal Access Token with the `public_repo` scope. The WinGet Releaser action currently requires a classic PAT; fine-grained tokens are not supported by that action.
+1. Create a **classic** GitHub Personal Access Token with the `public_repo` scope. The WinGet Releaser action currently requires a classic PAT with `public_repo` and `workflow` scopes; fine-grained tokens are not supported. The `workflow` scope lets it synchronize workflow files from the upstream catalog repository.
 2. In this repository, open **Settings → Secrets and variables → Actions → Secrets** and add `WINGET_TOKEN` with that token.
 3. Under **Variables**, add `WINGET_PUBLISH_ENABLED` with value `true`.
 
