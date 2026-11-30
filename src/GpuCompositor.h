@@ -60,7 +60,8 @@ namespace focusglass
         GpuCompositor& operator=(const GpuCompositor&) = delete;
 
         void Render(ID3D11Texture2D* capturedFrame, const RECT& monitorBounds,
-            const std::vector<RECT>& clearRegions, int blurLevel)
+            const std::vector<RECT>& clearRegions, int blurLevel,
+            const std::vector<RECT>& blurRegions = {})
         {
             if (!capturedFrame || clearRegions.empty())
                 return;
@@ -94,7 +95,11 @@ namespace focusglass
             composite.outputParams[1] = static_cast<float>(m_outputHeight);
             composite.outputParams[2] = 0.93f; // Keep the restrained backdrop brightness from v0.1.x.
             composite.outputParams[3] = 10.0f;  // Rounded foreground cutout corner radius.
-            composite.foregroundRect = ToLocalRect(clearRegions.front(), monitorBounds);
+            const bool overlapOnly = !blurRegions.empty();
+            composite.overlapOnly = overlapOnly ? 1U : 0U;
+
+            if (!clearRegions.empty())
+                composite.foregroundRect = ToLocalRect(clearRegions.front(), monitorBounds);
 
             // shadowParams: vertical offset, Gaussian sigma, opacity, reserved.
             composite.shadowParams[0] = 6.0f;
@@ -102,10 +107,26 @@ namespace focusglass
             composite.shadowParams[2] = 0.27f;
             composite.shadowParams[3] = 0.0f;
 
-            const size_t availableClearRects = clearRegions.size() > 1 ? clearRegions.size() - 1 : 0;
-            composite.clearCount = static_cast<UINT>(std::min<size_t>(availableClearRects, static_cast<size_t>(kMaxClearRects)));
-            for (UINT i = 0; i < composite.clearCount; ++i)
-                composite.clearRects[i] = ToLocalRect(clearRegions[i + 1], monitorBounds);
+            if (overlapOnly)
+            {
+                composite.clearCount = static_cast<UINT>(std::min<size_t>(
+                    clearRegions.size(), static_cast<size_t>(kMaxClearRects)));
+                for (UINT i = 0; i < composite.clearCount; ++i)
+                    composite.clearRects[i] = ToLocalRect(clearRegions[i], monitorBounds);
+
+                composite.blurCount = static_cast<UINT>(std::min<size_t>(
+                    blurRegions.size(), static_cast<size_t>(kMaxBlurRects)));
+                for (UINT i = 0; i < composite.blurCount; ++i)
+                    composite.blurRects[i] = ToLocalRect(blurRegions[i], monitorBounds);
+            }
+            else
+            {
+                const size_t availableClearRects = clearRegions.size() > 1 ? clearRegions.size() - 1 : 0;
+                composite.clearCount = static_cast<UINT>(std::min<size_t>(
+                    availableClearRects, static_cast<size_t>(kMaxFullModeClearRects)));
+                for (UINT i = 0; i < composite.clearCount; ++i)
+                    composite.clearRects[i] = ToLocalRect(clearRegions[i + 1], monitorBounds);
+            }
 
             m_context->UpdateSubresource(m_compositeConstants.get(), 0, nullptr, &composite, 0, 0);
 
@@ -150,7 +171,9 @@ namespace focusglass
         }
 
     private:
-        static constexpr UINT kMaxClearRects = 32;
+        static constexpr UINT kMaxClearRects = 128;
+        static constexpr UINT kMaxFullModeClearRects = 32;
+        static constexpr UINT kMaxBlurRects = 128;
 
         struct RenderTarget
         {
@@ -174,6 +197,10 @@ namespace focusglass
             UINT clearCount{};
             float padding[3]{};
             std::array<std::array<float, 4>, kMaxClearRects> clearRects{};
+            UINT blurCount{};
+            UINT overlapOnly{};
+            float blurPadding[2]{};
+            std::array<std::array<float, 4>, kMaxBlurRects> blurRects{};
         };
 
         static std::array<float, 4> ToLocalRect(const RECT& rect, const RECT& monitor)
@@ -270,7 +297,11 @@ cbuffer CompositeParams : register(b0)
     float4 shadowParams;       // vertical offset, sigma, opacity, reserved
     uint clearCount;
     float3 compositePadding;
-    float4 clearRects[32];
+    float4 clearRects[128];
+    uint blurCount;
+    uint overlapOnly;
+    float2 blurPadding;
+    float4 blurRects[128];
 };
 
 float RoundedRectDistance(float2 samplePosition, float4 boundsRect, float radius)
@@ -285,12 +316,33 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
 {
     float2 pixel = input.uv * outputParams.xy;
 
-    // Transparent cutout for the active window. The real window remains live and sharp.
-    float foregroundDistance = RoundedRectDistance(pixel, foregroundRect, outputParams.w);
-    if (foregroundDistance <= 0.0)
-        return float4(0.0, 0.0, 0.0, 0.0);
+    if (overlapOnly != 0)
+    {
+        // In overlap-only mode, transparent pixels everywhere except the
+        // rectangles of app windows covered by another app window.
+        bool insideBlurTarget = false;
+        [loop]
+        for (uint index = 0; index < blurCount; ++index)
+        {
+            float4 rect = blurRects[index];
+            if (pixel.x >= rect.x && pixel.x < rect.z && pixel.y >= rect.y && pixel.y < rect.w)
+            {
+                insideBlurTarget = true;
+                break;
+            }
+        }
+        if (!insideBlurTarget)
+            return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    else
+    {
+        // Existing full-desktop mode: the foreground window stays sharp and keeps its shadow.
+        float foregroundDistance = RoundedRectDistance(pixel, foregroundRect, outputParams.w);
+        if (foregroundDistance <= 0.0)
+            return float4(0.0, 0.0, 0.0, 0.0);
+    }
 
-    // Preserve only owned popups, taskbars and the configured top menu-bar safe area.
+    // Cut out all windows and system surfaces that must remain sharp.
     [loop]
     for (uint index = 0; index < clearCount; ++index)
     {
@@ -301,14 +353,18 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
 
     float4 color = SourceTexture.SampleLevel(LinearSampler, input.uv, 0);
 
-    // A medium soft shadow sits over the blurred backdrop and just outside the foreground.
-    float4 shadowRect = foregroundRect + float4(0.0, shadowParams.x, 0.0, shadowParams.x);
-    float shadowDistance = max(0.0, RoundedRectDistance(pixel, shadowRect, outputParams.w));
-    float shadow = shadowParams.z * exp(
-        -0.5 * (shadowDistance * shadowDistance) /
-        max(1.0, shadowParams.y * shadowParams.y));
+    if (overlapOnly == 0)
+    {
+        // Preserve the existing medium soft shadow in full-desktop mode only.
+        float4 shadowRect = foregroundRect + float4(0.0, shadowParams.x, 0.0, shadowParams.x);
+        float shadowDistance = max(0.0, RoundedRectDistance(pixel, shadowRect, outputParams.w));
+        float shadow = shadowParams.z * exp(
+            -0.5 * (shadowDistance * shadowDistance) /
+            max(1.0, shadowParams.y * shadowParams.y));
+        color.rgb *= (1.0 - shadow);
+    }
 
-    color.rgb *= outputParams.z * (1.0 - shadow);
+    color.rgb *= outputParams.z;
     return float4(color.rgb, 1.0);
 }
 )";

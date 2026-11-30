@@ -77,11 +77,45 @@ namespace
     constexpr UINT kMenuStartup = 1005;
     constexpr UINT kMenuCheckUpdates = 1006;
     constexpr UINT kMenuInstallUpdate = 1007;
+    constexpr UINT kMenuModeFullDesktop = 1008;
+    constexpr UINT kMenuModeOverlapOnly = 1009;
     constexpr UINT kWdaExcludeFromCapture = 0x00000011;
     constexpr int kTopSafeAreaPx = 30;       // Keeps the user's macOS-style top bar clear.
     constexpr int kMinBlurLevel = 1;
     constexpr int kMaxBlurLevel = 5;
     constexpr int kInitialBlurLevel = 1;
+    constexpr size_t kMaxOverlapRegions = 128;
+
+    enum class BlurMode : DWORD
+    {
+        FullDesktop = 0,
+        OverlapOnly = 1
+    };
+
+    BlurMode LoadBlurMode() noexcept
+    {
+        DWORD storedMode = static_cast<DWORD>(BlurMode::FullDesktop);
+        DWORD size = sizeof(storedMode);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\FocusGlass", L"BlurMode",
+            RRF_RT_REG_DWORD, nullptr, &storedMode, &size) == ERROR_SUCCESS &&
+            storedMode == static_cast<DWORD>(BlurMode::OverlapOnly))
+            return BlurMode::OverlapOnly;
+        return BlurMode::FullDesktop;
+    }
+
+    bool SaveBlurMode(BlurMode mode) noexcept
+    {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\FocusGlass", 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+            return false;
+
+        const DWORD storedMode = static_cast<DWORD>(mode);
+        const LONG result = RegSetValueExW(key, L"BlurMode", 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&storedMode), sizeof(storedMode));
+        RegCloseKey(key);
+        return result == ERROR_SUCCESS;
+    }
 
     HWND g_hostWindow = nullptr;
     HWND g_overlayWindow = nullptr;
@@ -907,6 +941,7 @@ namespace
         bool shouldBlur{};
         bool transientForeground{};
         std::vector<RECT> clearRegions;
+        std::vector<RECT> blurRegions;
     };
 
 
@@ -1153,6 +1188,102 @@ namespace
         return layout;
     }
 
+    WindowLayout BuildOverlapOnlyLayout(const MonitorInfo& monitor)
+    {
+        WindowLayout layout;
+        std::vector<TopLevelWindowRecord> windows;
+        TopLevelWindowContext windowContext{ nullptr, &windows };
+        EnumWindows(EnumTopLevelApplicationWindows, reinterpret_cast<LPARAM>(&windowContext));
+
+        // Only consider the portion of each application window visible on the primary display.
+        windows.erase(std::remove_if(windows.begin(), windows.end(),
+            [&monitor](TopLevelWindowRecord& window)
+            {
+                // Shell flyouts and the custom dock panel are UI surfaces, not app windows.
+                if (IsTransientForegroundSurface(window.hwnd))
+                    return true;
+
+                wchar_t className[128]{};
+                GetClassNameW(window.hwnd, className, ARRAYSIZE(className));
+                if (wcscmp(className, L"WindhawkMacIslandDockPanel") == 0)
+                    return true;
+
+                RECT clipped{};
+                if (!IntersectRect(&clipped, &window.bounds, &monitor.bounds))
+                    return true;
+                window.bounds = clipped;
+                return false;
+            }), windows.end());
+
+        if (windows.size() < 2)
+            return layout;
+
+        // EnumWindows is front-to-back. A window is a blur target when any
+        // independent application window above it intersects its visible bounds.
+        std::vector<bool> overlapped(windows.size(), false);
+        for (size_t above = 0; above < windows.size(); ++above)
+        {
+            for (size_t below = above + 1; below < windows.size(); ++below)
+            {
+                if (RectanglesIntersect(windows[above].bounds, windows[below].bounds))
+                    overlapped[below] = true;
+            }
+        }
+
+        if (std::none_of(overlapped.begin(), overlapped.end(), [](bool value) { return value; }))
+            return layout;
+
+        for (size_t index = 0; index < windows.size(); ++index)
+        {
+            if (overlapped[index])
+                layout.blurRegions.push_back(windows[index].bounds);
+            else
+                layout.clearRegions.push_back(windows[index].bounds);
+        }
+
+        // Owned dialogs and popups are UI surfaces, not independent app windows.
+        // Keep them sharp regardless of whether their owner is a blur target.
+        for (const auto& window : windows)
+        {
+            OwnedPopupContext popupContext{ window.hwnd, &layout.clearRegions };
+            EnumWindows(EnumOwnedPopups, reinterpret_cast<LPARAM>(&popupContext));
+        }
+
+        // Preserve the Windows taskbar and secondary taskbars.
+        struct TaskbarContext { std::vector<RECT>* regions; } taskbarContext{ &layout.clearRegions };
+        EnumWindows([](HWND hwnd, LPARAM param) -> BOOL
+        {
+            wchar_t className[128]{};
+            GetClassNameW(hwnd, className, ARRAYSIZE(className));
+            if (wcscmp(className, L"Shell_TrayWnd") == 0 ||
+                wcscmp(className, L"Shell_SecondaryTrayWnd") == 0)
+            {
+                RECT rect{};
+                if (GetWindowRect(hwnd, &rect))
+                    reinterpret_cast<TaskbarContext*>(param)->regions->push_back(rect);
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&taskbarContext));
+
+        // Keep the custom menu bar sharp, as in the existing desktop-wide mode.
+        layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
+            monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+
+        if (layout.blurRegions.size() > kMaxOverlapRegions ||
+            layout.clearRegions.size() > kMaxOverlapRegions)
+        {
+            Log(L"OVERLAP_LAYOUT skipped: the visible window mask exceeded the safe region limit.");
+            layout.blurRegions.clear();
+            layout.clearRegions.clear();
+            return layout;
+        }
+
+        layout.shouldBlur = true;
+        Log(L"OVERLAP_LAYOUT targets=" + std::to_wstring(layout.blurRegions.size()) +
+            L" sharpRegions=" + std::to_wstring(layout.clearRegions.size()));
+        return layout;
+    }
+
     std::filesystem::path GetStartupShortcutPath()
     {
         PWSTR startupFolder = nullptr;
@@ -1238,6 +1369,7 @@ namespace
         {
             m_instance = instance;
             m_monitor = GetPrimaryMonitor();
+            m_blurMode = LoadBlurMode();
             RegisterHostWindow();
             RegisterOverlayWindow();
 
@@ -1341,6 +1473,8 @@ namespace
                 else if (LOWORD(wParam) == kMenuExit) { self->m_exitRequested = true; DestroyWindow(hwnd); }
                 else if (LOWORD(wParam) == kMenuIncreaseBlur) self->AdjustBlur(+1);
                 else if (LOWORD(wParam) == kMenuDecreaseBlur) self->AdjustBlur(-1);
+                else if (LOWORD(wParam) == kMenuModeFullDesktop) self->SetBlurMode(BlurMode::FullDesktop);
+                else if (LOWORD(wParam) == kMenuModeOverlapOnly) self->SetBlurMode(BlurMode::OverlapOnly);
                 else if (LOWORD(wParam) == kMenuStartup) self->ToggleStartupSetting();
                 else if (LOWORD(wParam) == kMenuCheckUpdates) self->StartUpdateCheck();
                 else if (LOWORD(wParam) == kMenuInstallUpdate) self->InstallUpdateAndRestart();
@@ -1505,6 +1639,19 @@ namespace
             GetCursorPos(&point);
             HMENU menu = CreatePopupMenu();
             if (!menu) return;
+            HMENU blurModeMenu = CreatePopupMenu();
+            if (blurModeMenu)
+            {
+                const UINT fullModeFlags = MF_STRING |
+                    (m_blurMode == BlurMode::FullDesktop ? MF_CHECKED : 0);
+                const UINT overlapModeFlags = MF_STRING |
+                    (m_blurMode == BlurMode::OverlapOnly ? MF_CHECKED : 0);
+                AppendMenuW(blurModeMenu, fullModeFlags, kMenuModeFullDesktop, L"Full desktop blur");
+                AppendMenuW(blurModeMenu, overlapModeFlags, kMenuModeOverlapOnly, L"Overlap-only app blur");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(blurModeMenu), L"Blur mode");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
+
             const int level = m_blurLevel->load(std::memory_order_relaxed);
             const UINT increaseFlags = MF_STRING | (level >= kMaxBlurLevel ? MF_GRAYED : 0);
             const UINT decreaseFlags = MF_STRING | (level <= kMinBlurLevel ? MF_GRAYED : 0);
@@ -1743,6 +1890,26 @@ catch {
             }
         }
 
+        void SetBlurMode(BlurMode mode)
+        {
+            if (m_blurMode == mode)
+                return;
+
+            m_blurMode = mode;
+            m_layoutDirty = true;
+            if (!SaveBlurMode(mode))
+                Log(L"Could not persist the selected blur mode.");
+
+            const wchar_t* modeName = mode == BlurMode::OverlapOnly
+                ? L"Overlap-only app blur"
+                : L"Full desktop blur";
+            UpdateTrayTip((std::wstring(L"FocusGlass - ") + modeName).c_str());
+            ShowBlurNotification(modeName);
+
+            if (m_enabled)
+                RenderLatest();
+        }
+
         void AdjustBlur(int delta)
         {
             const int current = m_blurLevel->load(std::memory_order_relaxed);
@@ -1903,36 +2070,52 @@ catch {
             if (!m_capture->GetLatestFrame(frame) || !frame || frame->texture.get() == nullptr)
                 return;
 
+            const bool overlapOnly = m_blurMode == BlurMode::OverlapOnly;
             HWND foreground = GetForegroundWindow();
-            if (!foreground || foreground == m_host || foreground == m_overlay ||
-                foreground == GetShellWindow())
-            {
-                HideOverlay();
-                return;
-            }
-
             RECT foregroundRect{};
-            if (!GetVisibleFrameBounds(foreground, foregroundRect) ||
-                foregroundRect.right <= m_monitor.bounds.left || foregroundRect.left >= m_monitor.bounds.right ||
-                foregroundRect.bottom <= m_monitor.bounds.top || foregroundRect.top >= m_monitor.bounds.bottom)
+
+            if (!overlapOnly)
             {
-                // Never apply this primary-monitor overlay when focus is elsewhere.
-                m_layoutDirty = true;
-                m_cachedForegroundWindow = nullptr;
-                HideOverlay();
-                return;
+                if (!foreground || foreground == m_host || foreground == m_overlay ||
+                    foreground == GetShellWindow())
+                {
+                    HideOverlay();
+                    return;
+                }
+
+                if (!GetVisibleFrameBounds(foreground, foregroundRect) ||
+                    foregroundRect.right <= m_monitor.bounds.left || foregroundRect.left >= m_monitor.bounds.right ||
+                    foregroundRect.bottom <= m_monitor.bounds.top || foregroundRect.top >= m_monitor.bounds.bottom)
+                {
+                    // Never apply full-desktop mode when focus is elsewhere.
+                    m_layoutDirty = true;
+                    m_cachedForegroundWindow = nullptr;
+                    HideOverlay();
+                    return;
+                }
             }
 
             // Window geometry and z-order change far less often than captured
-            // desktop frames. Rebuild the layout only when a relevant WinEvent
-            // arrives, foreground changes, or the active frame bounds differ.
+            // desktop frames. Rebuild on relevant WinEvents, a mode change, or
+            // (for full-desktop mode) a foreground/window-bounds change.
             if (!m_layoutCacheEnabled || m_layoutDirty ||
-                m_cachedForegroundWindow != foreground ||
-                !RectanglesEqual(m_cachedForegroundRect, foregroundRect))
+                m_cachedBlurMode != m_blurMode ||
+                (!overlapOnly && (m_cachedForegroundWindow != foreground ||
+                    !RectanglesEqual(m_cachedForegroundRect, foregroundRect))))
             {
-                m_cachedLayout = BuildWindowLayout(m_overlay, foreground, foregroundRect, m_monitor);
-                m_cachedForegroundWindow = foreground;
-                m_cachedForegroundRect = foregroundRect;
+                if (overlapOnly)
+                {
+                    m_cachedLayout = BuildOverlapOnlyLayout(m_monitor);
+                    m_cachedForegroundWindow = nullptr;
+                    m_cachedForegroundRect = RECT{};
+                }
+                else
+                {
+                    m_cachedLayout = BuildWindowLayout(m_overlay, foreground, foregroundRect, m_monitor);
+                    m_cachedForegroundWindow = foreground;
+                    m_cachedForegroundRect = foregroundRect;
+                }
+                m_cachedBlurMode = m_blurMode;
                 m_layoutDirty = false;
             }
 
@@ -1947,7 +2130,7 @@ catch {
             {
                 // The retained WGC frame keeps the source texture valid until the GPU copy completes.
                 m_compositor->Render(frame->texture.get(), m_monitor.bounds, layout.clearRegions,
-                    m_blurLevel->load(std::memory_order_relaxed));
+                    m_blurLevel->load(std::memory_order_relaxed), layout.blurRegions);
                 ShowWindow(m_overlay, SW_SHOWNOACTIVATE);
             }
             catch (const winrt::hresult_error& e)
@@ -2015,6 +2198,8 @@ catch {
         WindowLayout m_cachedLayout{};
         HWND m_cachedForegroundWindow{};
         RECT m_cachedForegroundRect{};
+        BlurMode m_blurMode{ BlurMode::FullDesktop };
+        BlurMode m_cachedBlurMode{ BlurMode::FullDesktop };
         bool m_layoutCacheEnabled{ false };
         bool m_layoutDirty{ true };
         bool m_enabled{ false };
