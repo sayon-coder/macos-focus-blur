@@ -107,6 +107,24 @@ namespace
         return result;
     }
 
+    bool IsWinGetManagedInstall() noexcept
+    {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\FocusGlass", 0,
+            KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+            return false;
+
+        wchar_t provider[32]{};
+        DWORD type = 0;
+        DWORD size = sizeof(provider);
+        const LONG result = RegQueryValueExW(key, L"UpdateProvider", nullptr,
+            &type, reinterpret_cast<LPBYTE>(provider), &size);
+        RegCloseKey(key);
+
+        return result == ERROR_SUCCESS && type == REG_SZ &&
+            _wcsicmp(provider, L"winget") == 0;
+    }
+
     void Log(const std::wstring& message)
     {
         try
@@ -1077,8 +1095,14 @@ namespace
                 m_capture->Device(), m_capture->Context(), m_overlay,
                 m_monitor.width, m_monitor.height);
             AddTrayIcon();
-            if (!SetTimer(m_host, kUpdateCheckTimerId, kUpdateCheckInitialDelayMs, nullptr))
+            if (IsWinGetManagedInstall())
+            {
+                Log(L"WinGet-managed installation detected. In-app updates are disabled; use winget upgrade --all.");
+            }
+            else if (!SetTimer(m_host, kUpdateCheckTimerId, kUpdateCheckInitialDelayMs, nullptr))
+            {
                 Log(L"Could not schedule the automatic update check.");
+            }
             m_enabled = true;
             ShowOverlay();
             Log(L"FocusGlass v1.0.0 started. GPU Gaussian blur and DirectComposition are active; blur level defaults to 1/5.");
@@ -1316,9 +1340,17 @@ namespace
             const UINT startupFlags = MF_STRING | (IsStartupShortcutEnabled() ? MF_CHECKED : 0);
             AppendMenuW(menu, startupFlags, kMenuStartup, L"Start with Windows");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, kMenuCheckUpdates, L"Check for updates");
-            AppendMenuW(menu, m_updateAvailable ? MF_STRING : (MF_STRING | MF_GRAYED),
-                kMenuInstallUpdate, L"Install update and restart");
+            if (IsWinGetManagedInstall())
+            {
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, kMenuCheckUpdates,
+                    L"Updates managed by WinGet");
+            }
+            else
+            {
+                AppendMenuW(menu, MF_STRING, kMenuCheckUpdates, L"Check for updates");
+                AppendMenuW(menu, m_updateAvailable ? MF_STRING : (MF_STRING | MF_GRAYED),
+                    kMenuInstallUpdate, L"Install update and restart");
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit FocusGlass");
             HideOverlay();
@@ -1331,6 +1363,12 @@ namespace
 
         void StartUpdateCheck()
         {
+            if (IsWinGetManagedInstall())
+            {
+                ShowBlurNotification(L"Updates are managed by WinGet. Run: winget upgrade --all");
+                return;
+            }
+
             if (m_updateAvailable)
             {
                 ShowBlurNotification(L"A FocusGlass update is already downloaded. Install it from the menu.");
@@ -1381,7 +1419,7 @@ namespace
 
         void InstallUpdateAndRestart()
         {
-            if (!m_updateAvailable)
+            if (IsWinGetManagedInstall() || !m_updateAvailable)
                 return;
 
             try
