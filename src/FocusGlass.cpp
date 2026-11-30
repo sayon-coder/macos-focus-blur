@@ -1035,7 +1035,14 @@ namespace
 
 
 
-    WindowLayout BuildWindowLayout(HWND foreground, const RECT& foregroundRect,
+    bool IsAboveOverlay(HWND overlay, HWND hwnd)
+    {
+        for (HWND h = GetWindow(overlay, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
+            if (h == hwnd) return true;
+        return false;
+    }
+
+    WindowLayout BuildWindowLayout(HWND overlayWindow, HWND foreground, const RECT& foregroundRect,
         const MonitorInfo& monitor)
     {
         WindowLayout layout;
@@ -1095,7 +1102,9 @@ namespace
             return layout;
 
         layout.shouldBlur = true;
-        layout.clearRegions.push_back(foregroundRect);
+        layout.clearRegions.push_back(IsAboveOverlay(overlayWindow, foreground)
+            ? RECT{ -20000, -20000, -19999, -19999 }
+            : foregroundRect);
 
         if (!layout.transientForeground)
         {
@@ -1921,7 +1930,7 @@ catch {
                 m_cachedForegroundWindow != foreground ||
                 !RectanglesEqual(m_cachedForegroundRect, foregroundRect))
             {
-                m_cachedLayout = BuildWindowLayout(foreground, foregroundRect, m_monitor);
+                m_cachedLayout = BuildWindowLayout(m_overlay, foreground, foregroundRect, m_monitor);
                 m_cachedForegroundWindow = foreground;
                 m_cachedForegroundRect = foregroundRect;
                 m_layoutDirty = false;
