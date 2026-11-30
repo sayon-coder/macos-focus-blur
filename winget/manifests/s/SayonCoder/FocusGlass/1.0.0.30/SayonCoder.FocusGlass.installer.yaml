@@ -1,0 +1,15 @@
+PackageIdentifier: SayonCoder.FocusGlass
+PackageVersion: 1.0.0.30
+Installers:
+  - Architecture: x64
+    InstallerLocale: en-US
+    InstallerType: inno
+    Scope: user
+    MinimumOSVersion: 10.0.19041.0
+    InstallerUrl: https://github.com/sayon-coder/macos-focus-blur/releases/download/build-0e88d1a2db29e6a389cf368f13b04675ff8031b0/FocusGlass-Setup.exe
+    InstallerSha256: debd0332ffebedbdf3ee04ac505eb6ce05b49d9dde5cc0159d5fa4a7528c4218
+    AppsAndFeaturesEntries:
+      - DisplayName: FocusGlass
+        Publisher: Sayon Coder
+ManifestType: installer
+ManifestVersion: 1.12.0
