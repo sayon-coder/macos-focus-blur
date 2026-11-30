@@ -43,7 +43,7 @@ winget install --id SayonCoder.FocusGlass --exact
 
 The per-user installer uses:
 
-`%LOCALAPPDATA%\\Programs\\FocusGlass`
+`%LOCALAPPDATA%\Programs\FocusGlass`
 
 It registers the installed version for WinGet. If a `FocusGlass.lnk` shortcut already exists in the current user's Startup folder, the installer retargets it to the installed executable. After migration, use:
 
