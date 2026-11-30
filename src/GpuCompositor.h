@@ -363,9 +363,12 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
         {
             D3D11_SAMPLER_DESC desc{};
             desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-            desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-            desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-            desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            // Mirror pixels beyond the texture boundary instead of repeating the
+            // outermost texel. This keeps the Gaussian blur radius consistent right
+            // up to the physical edges of the captured monitor.
+            desc.AddressU = D3D11_TEXTURE_ADDRESS_MIRROR;
+            desc.AddressV = D3D11_TEXTURE_ADDRESS_MIRROR;
+            desc.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
             desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
             desc.MinLOD = 0.0f;
             desc.MaxLOD = D3D11_FLOAT32_MAX;
