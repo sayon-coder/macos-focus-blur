@@ -1,42 +1,54 @@
 # WinGet publishing
 
-Package identifier: `SayonCoder.FocusGlass`
+**Package identifier:** `SayonCoder.FocusGlass`  
+**Manifest version submitted:** `1.0.0.34`  
+**Microsoft catalog PR:** [microsoft/winget-pkgs #492960](https://github.com/microsoft/winget-pkgs/pull/492960)
 
-The Windows build workflow now creates a per-user Inno Setup installer and publishes it as `FocusGlass-Setup.exe` alongside the standalone executable. The installer registers a stable Add/Remove Programs entry with the same package version as the WinGet manifest. It also marks the installation as WinGet-managed, which disables FocusGlass' separate in-app updater to prevent two update systems from racing.
+The Windows build workflow creates a per-user Inno Setup package named `FocusGlass-Setup.exe` alongside the standalone `FocusGlass.exe`. The installer registers FocusGlass in Add/Remove Programs with the package version required by WinGet and marks the installation as WinGet-managed. FocusGlass detects that marker and disables its own in-app updater so two update mechanisms do not compete.
 
-## Initial community submission
+## Initial Microsoft submission status
 
-The first version must be submitted to and accepted by the Microsoft community repository before the automated release action can update it.
+As of November 30, 2026, the initial package submission is open in [PR #492960](https://github.com/microsoft/winget-pkgs/pull/492960).
 
-1. Fork https://github.com/microsoft/winget-pkgs into the `sayon-coder` account.
-2. Copy the version directory from `winget/manifests/s/SayonCoder/FocusGlass/<version>/` into the fork at `manifests/s/SayonCoder/FocusGlass/<version>/`.
-3. Open a pull request from `sayon-coder/winget-pkgs` to `microsoft/winget-pkgs`.
-4. Wait for Microsoft's manifest validation and review. The package is not discoverable by the public `winget` source until that PR is merged.
+- The PR's manifest files have been updated to version `1.0.0.34`.
+- The installer URL and SHA-256 in the manifest match the published GitHub Release asset.
+- Microsoft's CLA check has passed.
+- Microsoft manifest validation and maintainer review are still required.
+- The package is **not yet available** from the default public WinGet source. Do not expect `winget install` or `winget upgrade --all` to find it until the PR is merged and the catalog has synchronized.
 
-## Automatic version updates
+The submitted manifest directory is:
 
-After the initial package version is merged:
+`manifests/s/SayonCoder/FocusGlass/1.0.0.34/`
 
-1. Create a **classic** GitHub Personal Access Token with the `public_repo` scope. The WinGet Releaser action currently requires a classic PAT with `public_repo` and `workflow` scopes; fine-grained tokens are not supported. The `workflow` scope lets it synchronize workflow files from the upstream catalog repository.
+## Automatic version updates after the first merge
+
+After the initial manifest is accepted and merged:
+
+1. Create a **classic** GitHub Personal Access Token with the `public_repo` and `workflow` scopes. The configured WinGet Releaser action uses this token to update the fork and open manifest PRs; fine-grained tokens are not supported by the current action configuration.
 2. In this repository, open **Settings → Secrets and variables → Actions → Secrets** and add `WINGET_TOKEN` with that token.
 3. Under **Variables**, add `WINGET_PUBLISH_ENABLED` with value `true`.
 
-Each successful application build on `main` publishes a GitHub Release with a monotonically increasing package version (`1.0.0.<workflow-run-number>`). The Windows build workflow then uses WinGet Releaser to open an update PR against the fork. The update action is intentionally disabled until the initial community manifest is accepted.
+Each successful application build on `main` publishes a GitHub Release with a monotonically increasing package version in the format `1.0.0.<workflow-run-number>`. When enabled, the Windows workflow uses WinGet Releaser to open an update PR against the `sayon-coder/winget-pkgs` fork. The publisher step is intentionally disabled until the initial public catalog entry has been merged and the token/variable have been configured.
 
-Once Microsoft merges an update PR, `winget upgrade --all` will upgrade FocusGlass like any other catalog package.
+Each subsequent package version must still pass Microsoft's manifest validation and be merged before it appears in the public WinGet catalog.
 
-## Installation migration
+## Installation after catalog acceptance
 
-A raw `FocusGlass.exe` launched from an extracted ZIP is not a registered WinGet installation. After the package appears in the public catalog, exit that old copy and install the package once with:
+A raw `FocusGlass.exe` launched from an extracted ZIP is not a registered WinGet installation. Once the initial package is accepted and visible in the default source, migrate to the managed installation:
 
 ```powershell
+# Close the standalone FocusGlass instance first, then:
 winget install --id SayonCoder.FocusGlass --exact
 ```
 
-The installer uses the per-user location `%LOCALAPPDATA%\\Programs\\FocusGlass`, registers the package version for WinGet, and retargets an existing `FocusGlass.lnk` in the current user's Startup folder if one is present. After this one-time migration, use:
+The per-user installer uses:
+
+`%LOCALAPPDATA%\\Programs\\FocusGlass`
+
+It registers the installed version for WinGet. If a `FocusGlass.lnk` shortcut already exists in the current user's Startup folder, the installer retargets it to the installed executable. After migration, use:
 
 ```powershell
 winget upgrade --all
 ```
 
-The GitHub in-app updater remains available for standalone ZIP installations; WinGet-managed installations use WinGet exclusively.
+WinGet-managed installations use WinGet exclusively for updates. Standalone ZIP installations continue to use FocusGlass' in-app updater.
