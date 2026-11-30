@@ -905,8 +905,50 @@ namespace
     struct WindowLayout
     {
         bool shouldBlur{};
+        bool transientForeground{};
         std::vector<RECT> clearRegions;
     };
+
+    bool IsTransientForegroundSurface(HWND hwnd) noexcept
+    {
+        if (!hwnd)
+            return false;
+
+        // Tool windows and owned windows are transient surfaces (menus, flyouts,
+        // utility popups). Their background should be blurred across the display,
+        // not only where it geometrically overlaps the popup rectangle.
+        const LONG_PTR extendedStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((extendedStyle & WS_EX_TOOLWINDOW) != 0 || GetWindow(hwnd, GW_OWNER) != nullptr)
+            return true;
+
+        // Windows 11 Quick Settings is hosted by ShellExperienceHost. It may be
+        // presented as a normal top-level XAML island rather than an owned popup,
+        // so recognize the shell host explicitly.
+        DWORD processId = 0;
+        GetWindowThreadProcessId(hwnd, &processId);
+        if (processId == 0)
+            return false;
+
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+        if (!process)
+            return false;
+
+        std::wstring imagePath(32768, L'\\0');
+        DWORD pathLength = static_cast<DWORD>(imagePath.size());
+        const BOOL queried = QueryFullProcessImageNameW(
+            process, 0, imagePath.data(), &pathLength);
+        CloseHandle(process);
+        if (!queried || pathLength == 0)
+            return false;
+
+        imagePath.resize(pathLength);
+        const std::wstring executable = std::filesystem::path(imagePath).filename().wstring();
+        return _wcsicmp(executable.c_str(), L"ShellExperienceHost.exe") == 0 ||
+            _wcsicmp(executable.c_str(), L"StartMenuExperienceHost.exe") == 0 ||
+            _wcsicmp(executable.c_str(), L"SearchHost.exe") == 0;
+    }
+
+
 
     WindowLayout BuildWindowLayout(HWND foreground, const RECT& foregroundRect,
         const MonitorInfo& monitor)
@@ -924,32 +966,40 @@ namespace
             return layout;
 
         const size_t activeIndex = static_cast<size_t>(std::distance(windows.begin(), active));
-        bool hasOverlappingBackground = false;
+        layout.transientForeground = IsTransientForegroundSurface(foreground);
+
+        bool hasBackground = false;
         for (size_t index = activeIndex + 1; index < windows.size(); ++index)
         {
-            if (RectanglesIntersect(foregroundRect, windows[index].bounds))
+            if (layout.transientForeground ||
+                RectanglesIntersect(foregroundRect, windows[index].bounds))
             {
-                hasOverlappingBackground = true;
+                hasBackground = true;
                 break;
             }
         }
 
-        // Side-by-side windows are intentional simultaneous workspaces.
-        // With no lower-z-order app window under the foreground window, do not
-        // create the blur overlay at all.
-        if (!hasOverlappingBackground)
+        // A transient flyout (notably Windows 11 Quick Settings) is a small
+        // foreground surface over the desktop. Blur all lower-z-order app
+        // windows behind it so unrelated window edges do not remain as sharp
+        // strips beside the flyout. Normal application windows retain the
+        // side-by-side workspace behavior.
+        if (!hasBackground)
             return layout;
 
         layout.shouldBlur = true;
         layout.clearRegions.push_back(foregroundRect);
 
-        // Preserve independent windows that sit beside the active window.
-        // Only geometrically overlapping windows behind the active window
-        // remain under the blurred backdrop.
-        for (size_t index = activeIndex + 1; index < windows.size(); ++index)
+        if (!layout.transientForeground)
         {
-            if (!RectanglesIntersect(foregroundRect, windows[index].bounds))
-                layout.clearRegions.push_back(windows[index].bounds);
+            // Preserve independent windows beside a normal active application.
+            // For transient surfaces, intentionally do not add these windows
+            // to the clear mask: they are part of the blurred desktop backdrop.
+            for (size_t index = activeIndex + 1; index < windows.size(); ++index)
+            {
+                if (!RectanglesIntersect(foregroundRect, windows[index].bounds))
+                    layout.clearRegions.push_back(windows[index].bounds);
+            }
         }
 
         // Keep popups owned by the foreground application sharp.
