@@ -123,6 +123,6 @@ jobs:
           identifier: SayonCoder.FocusGlass
           version: ${{ steps.package-version.outputs.version }}
           release-tag: build-${{ github.sha }}
-          installers-regex: '^FocusGlass-Setup\.exe
+          installers-regex: '^FocusGlass-Setup[.]exe$'
           fork-user: sayon-coder
           token: ${{ secrets.WINGET_TOKEN }}
