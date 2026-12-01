@@ -153,3 +153,9 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Explicitly clear utility windows and recognized Windows shell flyouts from overlap-only blur masks, preventing the topmost overlay from blurring Start/Search, Quick Settings, owned popups or the custom dock surface.
 - Replace repeated per-app owned-popup enumerations with one protected-surface enumeration pass in overlap-only mode.
 - Fix the native settings status indicator so its fill and outline reflect the active/paused state.
+
+## v1.0.0.50 — Updater warning cleanup
+
+- Replace implicit wide-character-to-narrow-string conversion for the release marker with explicit ASCII validation and conversion.
+- Reject unexpected non-ASCII release tags rather than silently narrowing characters.
+- Remove the MSVC C4244 conversion warning from the updater path.
