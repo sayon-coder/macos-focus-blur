@@ -9,10 +9,10 @@ The project currently targets the **primary display**. Normal application window
 ## Current build
 
 - **Application line:** 1.0.0
-- **Latest published CI package build:** 1.0.0.34
+- **Latest published CI package build:** 1.0.0.39
 - **Architecture:** Windows x64
-- **Latest release:** [FocusGlass 1.0.0.34](https://github.com/sayon-coder/macos-focus-blur/releases/tag/build-c539a1e30c993ee53324003b9f2f6453fbab31d1)
-- **Latest successful Windows build:** [GitHub Actions run #34](https://github.com/sayon-coder/macos-focus-blur/actions/runs/46390971745)
+- **Latest release:** [FocusGlass 1.0.0.39](https://github.com/sayon-coder/macos-focus-blur/releases/tag/build-38dc7246dff9dcf6d059c8afb5784c5a1a6de630)
+- **Latest successful Windows build:** [GitHub Actions run #39](https://github.com/sayon-coder/macos-focus-blur/actions/runs/46691121310)
 
 CI package versions use the format `1.0.0.<GitHub Actions run number>`. A successful build on `main` publishes a GitHub Release; pull-request builds are validation-only.
 
@@ -47,9 +47,9 @@ Blur strength has five levels. Level 1 is the default. The tray notification and
 The tray menu's **Blur mode** submenu offers two behaviours. Press **Ctrl + Alt + M** at any time to switch between them; the tray menu also shows the currently selected mode. **Overlap-only app blur is the default on first launch**; an explicitly selected mode is saved and restored on later launches:
 
 - **Full desktop blur:** the existing behaviour, which blurs the desktop backdrop while preserving the foreground window and independent side-by-side windows.
-- **Overlap-only app blur:** only an application window whose visible rectangle intersects an application window above it is blurred. Windows not covered by another app, covering windows, the taskbar, the top menu-bar safe area, and uncovered desktop remain sharp.
+- **Overlap-only app blur:** only the actually visible portions of application windows covered by another application window are blurred. The layout walks windows front-to-back and subtracts visible regions above each window, so an obscured middle window cannot incorrectly cover pixels visible from a lower window. Uncovered desktop, the taskbar, owned popups and the top menu-bar safe area remain sharp.
 
-The selected blur mode is saved in the current user's HKCU\\Software\\FocusGlass registry settings and survives restarts. Window movement, visibility and z-order changes trigger a layout refresh.
+The selected blur mode is saved in the current user's HKCU\\Software\\FocusGlass registry settings and survives restarts. Window movement, visibility and z-order changes trigger a layout refresh. Overlap-only rendering uses a bounded region budget; if a mask exceeds that limit, FocusGlass skips the effect rather than silently blurring windows that should remain sharp.
 
 The tray menu also includes **Start with Windows**. This creates or removes a shortcut in the current user's Startup folder; no administrator privileges are required. It takes effect at the next sign-in.
 
@@ -116,7 +116,7 @@ No separate NuGet restore is required; the Windows SDK supplies the C++/WinRT he
    artifacts\x64\Release\FocusGlass.exe
    ```
 
-The build script locates Visual Studio 2022/MSBuild and selects an installed Windows SDK version that contains the C++/WinRT headers.
+The build script locates Visual Studio 2022/MSBuild and selects an installed Windows SDK version that contains the C++/WinRT headers. Before compiling C++, it extracts the same embedded HLSL source used by the application and validates all four shader entrypoints with the Windows SDK `fxc.exe` compiler.
 
 Release builds use the statically linked MSVC runtime (`/MT`). Visual Studio Build Tools are needed to compile the application, not to run the resulting Release executable.
 
@@ -137,7 +137,7 @@ A failed build does not publish a release. Pull-request builds do not publish re
 ## Known limitations and validation status
 
 - **Primary display only.** Multi-monitor capture and per-monitor compositing are not implemented.
-- **Quick Settings edge coverage is still under investigation.** The latest code recognizes both legacy and modern Windows shell hosts and records window/mask geometry for diagnosis, but the thin unblurred strips reported around the Quick Settings flyout have not yet been confirmed fixed on the target laptop. Do not treat this as a verified fix until it has been visually tested.
+- **Quick Settings edge coverage remains hardware/build-specific.** The latest code recognizes both legacy and modern Windows shell hosts, but visual verification is still required on each supported Windows configuration.
 - **No graphical settings window.** Blur strength, startup, update checks, pause/resume, and exit are controlled through global shortcuts and the tray menu.
 - **Blur strength is not persisted.** It returns to Level 1 on restart.
 - **Some protected surfaces may not capture normally**, including secure desktop/UAC prompts, lock screen, protected video, and certain exclusive-fullscreen or elevated applications.
@@ -157,7 +157,7 @@ Logs are written to:
 %LOCALAPPDATA%\FocusGlass\FocusGlass.log
 ```
 
-**Privacy note:** The current diagnostic build logs foreground and candidate window process names, window titles, handles, and screen rectangles to diagnose shell-flyout geometry. Review the log and remove any sensitive window titles before sharing it publicly.
+**Privacy note:** Normal builds do not log application window titles, process names, HWND values, or per-window screen rectangles. Review logs for local paths or other personal details before sharing them.
 
 ## License
 

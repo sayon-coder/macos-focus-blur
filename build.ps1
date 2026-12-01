@@ -72,6 +72,16 @@ if (-not $sdk) {
 Write-Host "Using MSBuild: $msbuild" -ForegroundColor Cyan
 if ($selectedVs) { Write-Host "Using Visual Studio: $selectedVs" -ForegroundColor Cyan }
 Write-Host "Using Windows SDK: $($sdk.Name)" -ForegroundColor Cyan
+$shaderValidator = Join-Path $root 'tools\ValidateShaders.ps1'
+if (-not (Test-Path -LiteralPath $shaderValidator)) {
+    throw "Shader validation script was not found: $shaderValidator"
+}
+Write-Host 'Validating all embedded HLSL entrypoints before compiling FocusGlass.' -ForegroundColor Cyan
+& $shaderValidator -SdkBinRoot (Join-Path $sdkRoot 'bin') -SdkVersion $sdk.Name
+if ($LASTEXITCODE -ne 0) {
+    throw "HLSL validation failed with exit code $LASTEXITCODE."
+}
+
 Write-Host 'Building FocusGlass (Release | x64). No NuGet restore is required; the SDK provides the C++/WinRT headers used by this project.' -ForegroundColor Cyan
 
 & $msbuild $sln /m /t:Build /p:Configuration=Release /p:Platform=x64 "/p:WindowsTargetPlatformVersion=$($sdk.Name)" /verbosity:minimal
@@ -85,4 +95,4 @@ if (-not (Test-Path $exe)) {
 }
 
 Write-Host "Build succeeded: $exe" -ForegroundColor Green
-Write-Host 'Before testing, read README.md. Ctrl+Alt+B pauses; Ctrl+Alt+Q exits.' -ForegroundColor Yellow
+Write-Host 'Controls: Ctrl+Alt+M switches blur modes; Ctrl+Alt+B pauses; Ctrl+Alt+Q exits.' -ForegroundColor Yellow

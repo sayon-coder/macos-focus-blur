@@ -172,7 +172,7 @@ namespace focusglass
 
     private:
         static constexpr UINT kMaxClearRects = 128;
-        static constexpr UINT kMaxFullModeClearRects = 32;
+        static constexpr UINT kMaxFullModeClearRects = 128;
         static constexpr UINT kMaxBlurRects = 128;
 
         struct RenderTarget

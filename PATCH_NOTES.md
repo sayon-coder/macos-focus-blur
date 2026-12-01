@@ -91,3 +91,13 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Set the default blur strength to level 1.
 - Kept the existing blur radius curve for levels 1–5; levels 6–10 are no longer available.
 - Product version remains v1.0.0.
+
+ 
+## v1.0.0.40 — Geometry and release validation hardening
+
+- Calculate overlap-only visibility front-to-back using visible-region subtraction rather than subtracting full rectangles of windows that may themselves be obscured.
+- Add constexpr rectangle-subtraction regression checks for centered cutouts, full occlusion, edge-touching and half-window coverage.
+- Fail closed when a window mask exceeds the compositor's bounded rectangle budget; do not silently truncate masks.
+- Increase the full-desktop clear-mask budget to match the compositor's 128-rectangle constant-buffer capacity and reject oversized layouts safely.
+- Remove verbose per-window diagnostics that recorded window titles, process names, handles and screen coordinates from normal logs.
+- Validate all embedded HLSL shader entrypoints with the Windows SDK shader compiler before the native application build.
