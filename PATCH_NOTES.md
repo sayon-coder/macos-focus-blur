@@ -144,3 +144,12 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Create D3D11 shader objects directly from the embedded bytecode at runtime; remove runtime HLSL compilation and the d3dcompiler link dependency.
 - Add a Windows-native geometry test executable covering center subtraction, full occlusion, edge-touching, half coverage and multiple overlapping occluders.
 - Run geometry tests and shader compilation before the application build in the local build script and GitHub Actions.
+
+## v1.0.0.48 — Adaptive render profiles and protected overlap surfaces
+
+- Add persistent **Responsive**, **Balanced (30 FPS)** and **Battery saver (20 FPS)** render profiles. Profiles cap compositor presentation work; they do not claim to change the Windows Graphics Capture callback rate.
+- Expose the performance profile in the tray menu and native settings control center.
+- Reset frame pacing when the profile changes or graphics resources are released so the next valid frame is not unnecessarily delayed.
+- Explicitly clear utility windows and recognized Windows shell flyouts from overlap-only blur masks, preventing the topmost overlay from blurring Start/Search, Quick Settings, owned popups or the custom dock surface.
+- Replace repeated per-app owned-popup enumerations with one protected-surface enumeration pass in overlap-only mode.
+- Fix the native settings status indicator so its fill and outline reflect the active/paused state.
