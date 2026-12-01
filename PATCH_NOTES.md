@@ -129,10 +129,18 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Lazily cache one render-target view per swap-chain back buffer rather than creating a COM render-target view on every frame.
 
  
-## v1.0.0.44 — Native settings control center and tray identity
+## v1.0.0.46 — Native settings control center and tray identity
 
 - Replace the generic Windows application tray glyph with a compact FocusGlass glass-mark icon drawn once at startup.
 - Add an on-demand native dark settings window with blur-mode cards, a 1–5 blur-strength slider, startup toggle, pause/resume and update actions.
 - Add an always-visible shortcut reference in the settings window.
 - Keep the settings surface crisp by suspending the compositor while settings are open; re-evaluate the desktop layout when the window closes.
 - Keep the application tray-based when settings are closed. No WebView, Electron or persistent animation loop is introduced.
+
+ 
+## Build hardening — Embedded shaders and geometry regression executable
+
+- Compile the four embedded HLSL entrypoints with the Windows SDK during the build and generate `src/GeneratedShaders.h` containing the compiled bytecode.
+- Create D3D11 shader objects directly from the embedded bytecode at runtime; remove runtime HLSL compilation and the d3dcompiler link dependency.
+- Add a Windows-native geometry test executable covering center subtraction, full occlusion, edge-touching, half coverage and multiple overlapping occluders.
+- Run geometry tests and shader compilation before the application build in the local build script and GitHub Actions.

@@ -9,7 +9,7 @@ The project currently targets the **primary display**. Normal application window
 ## Current build
 
 - **Application line:** 1.0.0
-- **Latest published CI package build:** 1.0.0.43
+- **Latest published CI package build:** 1.0.0.46
 - **Architecture:** Windows x64
 - **Latest release:** [Latest FocusGlass release](https://github.com/sayon-coder/macos-focus-blur/releases/latest)
 - **Latest successful Windows build:** [Windows x64 build workflow](https://github.com/sayon-coder/macos-focus-blur/actions/workflows/windows-build.yml)
@@ -19,6 +19,7 @@ CI package versions use the format `1.0.0.<GitHub Actions run number>`. A succes
 ## Features
 
 - **GPU blur pipeline:** Windows Graphics Capture keeps frames on the GPU. Direct3D 11 runs a downsample prefilter followed by separable horizontal and vertical Gaussian blur passes. The Gaussian kernel is calculated only when blur strength or output dimensions change; symmetric bilinear pairing reduces each blur pass from 25 texture samples to 13. Swap-chain render-target views are created lazily and reused instead of recreated every frame.
+- **Precompiled shaders:** The build compiles the four HLSL entrypoints with the Windows SDK and embeds their bytecode in the executable. FocusGlass creates D3D11 shader objects directly from embedded bytecode; it does not compile HLSL at application startup.
 - **DirectComposition overlay:** The full-screen composition overlay presents the blurred backdrop and foreground cutout without CPU pixel readback.
 - **Foreground preservation:** The active application remains sharp with a rounded-corner cutout and a medium soft drop shadow.
 - **Window-aware layout:** Overlapping background windows are blurred. Independent side-by-side windows remain sharp for normal application foregrounds.
@@ -63,7 +64,7 @@ The tray menu also includes **Start with Windows**. This creates or removes a sh
 3. Put it in a stable, writable folder, for example `%LOCALAPPDATA%\Programs\FocusGlass`.
 4. Run `FocusGlass.exe`.
 
-The standalone Release executable does not require Visual Studio Build Tools, MSVC, the Windows SDK, .NET, or a separately installed Visual C++ Redistributable. It does require a supported Windows version and its built-in graphics components.
+The standalone Release executable does not require Visual Studio Build Tools, MSVC, the Windows SDK, .NET, or a separately installed Visual C++ Redistributable. Shader bytecode is embedded in the executable; the Windows SDK shader compiler is needed only to build FocusGlass, not to run it. It does require a supported Windows version and its built-in graphics components.
 
 For standalone installations, FocusGlass checks for updates 20 seconds after launch and then every six hours. You can also choose **Check for updates** from the tray menu. When an update is available, FocusGlass downloads it in the background, verifies its SHA-256 digest, and asks whether to install and restart. The installer keeps a backup of the previous executable during the replacement.
 
@@ -117,7 +118,7 @@ No separate NuGet restore is required; the Windows SDK supplies the C++/WinRT he
    artifacts\x64\Release\FocusGlass.exe
    ```
 
-The build script locates Visual Studio 2022/MSBuild and selects an installed Windows SDK version that contains the C++/WinRT headers. Before compiling C++, it extracts the same embedded HLSL source used by the application and validates all four shader entrypoints with the Windows SDK `fxc.exe` compiler.
+The build script locates Visual Studio 2022/MSBuild and selects an installed Windows SDK version that contains the C++/WinRT headers. It runs the window-geometry regression executable, compiles all four embedded HLSL entrypoints with the Windows SDK `fxc.exe`, generates `src/GeneratedShaders.h` with the bytecode, then builds the application. The generated header is ignored by Git and recreated on each build.
 
 Release builds use the statically linked MSVC runtime (`/MT`). Visual Studio Build Tools are needed to compile the application, not to run the resulting Release executable.
 

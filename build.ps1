@@ -72,15 +72,29 @@ if (-not $sdk) {
 Write-Host "Using MSBuild: $msbuild" -ForegroundColor Cyan
 if ($selectedVs) { Write-Host "Using Visual Studio: $selectedVs" -ForegroundColor Cyan }
 Write-Host "Using Windows SDK: $($sdk.Name)" -ForegroundColor Cyan
+$testRunner = Join-Path $root 'tools\RunGeometryTests.ps1'
+if (-not (Test-Path -LiteralPath $testRunner)) { throw "Geometry test runner was not found: $testRunner" }
+$testVisualStudioRoot = $selectedVs
+if (-not $testVisualStudioRoot) {
+    $testVisualStudioRoot = $msbuild
+    1..4 | ForEach-Object { $testVisualStudioRoot = Split-Path -Parent $testVisualStudioRoot }
+}
+Write-Host 'Running window-geometry regression tests.' -ForegroundColor Cyan
+& $testRunner -VisualStudioRoot $testVisualStudioRoot
+if ($LASTEXITCODE -ne 0) { throw "Window-geometry tests failed with exit code $LASTEXITCODE." }
+
 $shaderValidator = Join-Path $root 'tools\ValidateShaders.ps1'
 if (-not (Test-Path -LiteralPath $shaderValidator)) {
     throw "Shader validation script was not found: $shaderValidator"
 }
-Write-Host 'Validating all embedded HLSL entrypoints before compiling FocusGlass.' -ForegroundColor Cyan
+Write-Host 'Compiling HLSL entrypoints and generating embedded GPU bytecode before compiling FocusGlass.' -ForegroundColor Cyan
 & $shaderValidator -SdkBinRoot (Join-Path $sdkRoot 'bin') -SdkVersion $sdk.Name
 if ($LASTEXITCODE -ne 0) {
-    throw "HLSL validation failed with exit code $LASTEXITCODE."
+    throw "HLSL compilation failed with exit code $LASTEXITCODE."
 }
+$generatedShaders = Join-Path $root 'src\GeneratedShaders.h'
+if (-not (Test-Path -LiteralPath $generatedShaders)) { throw "Generated shader bytecode header missing: $generatedShaders" }
+Write-Host "Embedded shader bytecode ready: $generatedShaders" -ForegroundColor Green
 
 Write-Host 'Building FocusGlass (Release | x64). No NuGet restore is required; the SDK provides the C++/WinRT headers used by this project.' -ForegroundColor Cyan
 

@@ -2,16 +2,15 @@
 
 #include <windows.h>
 #include <d3d11.h>
-#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
 #include <dcomp.h>
 #include <winrt/base.h>
+#include "GeneratedShaders.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -414,49 +413,18 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
 )";
         }
 
-        void CompileShader(const char* entryPoint, const char* profile,
-            winrt::com_ptr<ID3DBlob>& bytecode)
-        {
-            winrt::com_ptr<ID3DBlob> diagnostics;
-            const char* source = ShaderSource();
-            const HRESULT hr = D3DCompile(source, std::strlen(source), "FocusGlassGpu.hlsl",
-                nullptr, nullptr, entryPoint, profile, D3DCOMPILE_ENABLE_STRICTNESS,
-                0, bytecode.put(), diagnostics.put());
-
-            if (FAILED(hr))
-            {
-                std::string message = std::string("Could not compile GPU shader ") + entryPoint + ".";
-                if (diagnostics && diagnostics->GetBufferPointer())
-                {
-                    message += " ";
-                    message.append(static_cast<const char*>(diagnostics->GetBufferPointer()),
-                        diagnostics->GetBufferSize());
-                }
-                throw std::runtime_error(message);
-            }
-        }
-
         void CreateShaders()
         {
-            winrt::com_ptr<ID3DBlob> bytecode;
-            CompileShader("VSMain", "vs_4_0", bytecode);
-            FOCUSGLASS_CHECK_HRESULT(m_device->CreateVertexShader(bytecode->GetBufferPointer(),
-                bytecode->GetBufferSize(), nullptr, m_vertexShader.put()));
-
-            bytecode = nullptr;
-            CompileShader("PSDownsample", "ps_4_0", bytecode);
-            FOCUSGLASS_CHECK_HRESULT(m_device->CreatePixelShader(bytecode->GetBufferPointer(),
-                bytecode->GetBufferSize(), nullptr, m_downsamplePixelShader.put()));
-
-            bytecode = nullptr;
-            CompileShader("PSBlur", "ps_4_0", bytecode);
-            FOCUSGLASS_CHECK_HRESULT(m_device->CreatePixelShader(bytecode->GetBufferPointer(),
-                bytecode->GetBufferSize(), nullptr, m_blurPixelShader.put()));
-
-            bytecode = nullptr;
-            CompileShader("PSComposite", "ps_4_0", bytecode);
-            FOCUSGLASS_CHECK_HRESULT(m_device->CreatePixelShader(bytecode->GetBufferPointer(),
-                bytecode->GetBufferSize(), nullptr, m_compositePixelShader.put()));
+            FOCUSGLASS_CHECK_HRESULT(m_device->CreateVertexShader(
+                shaders::kVSMain, shaders::kVSMainSize, nullptr, m_vertexShader.put()));
+            FOCUSGLASS_CHECK_HRESULT(m_device->CreatePixelShader(
+                shaders::kPSDownsample, shaders::kPSDownsampleSize,
+                nullptr, m_downsamplePixelShader.put()));
+            FOCUSGLASS_CHECK_HRESULT(m_device->CreatePixelShader(
+                shaders::kPSBlur, shaders::kPSBlurSize, nullptr, m_blurPixelShader.put()));
+            FOCUSGLASS_CHECK_HRESULT(m_device->CreatePixelShader(
+                shaders::kPSComposite, shaders::kPSCompositeSize,
+                nullptr, m_compositePixelShader.put()));
         }
 
         void CreateSampler()
