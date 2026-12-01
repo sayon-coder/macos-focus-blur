@@ -9,7 +9,7 @@ The project currently targets the **primary display**. Normal application window
 ## Current build
 
 - **Application line:** 1.0.0
-- **Latest published CI package build:** 1.0.0.49
+- **Latest published CI package build:** 1.0.0.50
 - **Architecture:** Windows x64
 - **Latest release:** [Latest FocusGlass release](https://github.com/sayon-coder/macos-focus-blur/releases/latest)
 - **Latest successful Windows build:** [Windows x64 build workflow](https://github.com/sayon-coder/macos-focus-blur/actions/workflows/windows-build.yml)
