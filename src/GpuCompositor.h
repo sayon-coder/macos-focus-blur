@@ -300,7 +300,7 @@ cbuffer CompositeParams : register(b0)
     float4 clearRects[128];
     uint blurCount;
     uint overlapOnly;
-    float2 blurPadding;
+    float2 compositeBlurPadding;
     float4 blurRects[128];
 };
 
