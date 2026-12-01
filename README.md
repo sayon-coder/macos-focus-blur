@@ -25,7 +25,7 @@ CI package versions use the format `1.0.0.<GitHub Actions run number>`. A succes
 - **Shell flyouts:** Quick Settings and other recognized transient shell surfaces trigger blur behind the flyout instead of leaving unrelated background windows sharp beside it. The code recognizes the legacy `ShellExperienceHost.exe` host and the Windows 11 `ShellHost.exe` / `ControlCenterWindow` host, as well as Start and Search shell hosts.
 - **Protected UI regions:** Owned popups, Windows taskbars, and the top 30-pixel safe area are excluded from the blur. The top safe area preserves the custom macOS-style menu bar used on the developer's desktop.
 - **Click-through overlay:** The overlay does not take focus or block interaction with the applications underneath it.
-- **Adaptive capture lifecycle:** Window-event tracking remains active while idle, but Windows Graphics Capture and the GPU compositor are initialized only while an eligible blur target exists. They are released again when no blur is needed.
+- **Adaptive capture lifecycle:** Window-event tracking remains active while idle, but Windows Graphics Capture and the GPU compositor are initialized only while an eligible blur target exists. When a blur target disappears, resources are released after a short grace period to avoid GPU recreation churn during window dragging. A low-frequency idle poll is used only if Windows event hooks cannot all be installed.
 - **Capture-loop protection:** The overlay is excluded from screen capture. FocusGlass refuses to start if Windows does not allow this protection.
 - **Sleep/display recovery:** FocusGlass releases graphics resources before system suspend and attempts to recreate capture and compositor resources after resume or a display-configuration change.
 - **Single-instance guard:** A named mutex prevents multiple FocusGlass overlays from running at once.
@@ -141,7 +141,7 @@ A failed build does not publish a release. Pull-request builds do not publish re
 - **Quick Settings edge coverage remains hardware/build-specific.** The latest code recognizes both legacy and modern Windows shell hosts, but visual verification is still required on each supported Windows configuration.
 - **No graphical settings window.** Blur strength, startup, update checks, pause/resume, and exit are controlled through global shortcuts and the tray menu.
 - **Blur strength is not persisted.** It returns to Level 1 on restart.
-- **Adaptive capture wake-up depends on Windows window events.** If a driver or application does not emit expected WinEvents, FocusGlass may need a manual pause/resume to reinitialize its capture state.
+- **Adaptive capture fallback:** If one or more WinEvent hooks cannot be installed, FocusGlass uses a low-frequency idle layout poll. This fallback is less immediate than event-driven detection but avoids requiring a manual restart.
 - **Some protected surfaces may not capture normally**, including secure desktop/UAC prompts, lock screen, protected video, and certain exclusive-fullscreen or elevated applications.
 - **The overlay uses the primary monitor's dimensions.** Display changes trigger an automatic attempt to rebuild capture resources, but multi-monitor support remains out of scope.
 - **Runtime behavior is hardware- and driver-dependent.** A successful CI build verifies compilation and packaging, not visual quality, frame pacing, GPU utilization, or recovery on every Windows configuration.

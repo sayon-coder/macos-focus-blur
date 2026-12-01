@@ -64,7 +64,11 @@ namespace
     constexpr UINT kUpdateReadyMessage = WM_APP + 14;
     constexpr UINT_PTR kCaptureRestartTimerId = 0xF061;
     constexpr UINT_PTR kUpdateCheckTimerId = 0xF062;
+    constexpr UINT_PTR kIdleGraphicsReleaseTimerId = 0xF063;
+    constexpr UINT_PTR kIdleLayoutPollTimerId = 0xF064;
     constexpr UINT kCaptureRestartDelayMs = 1800;
+    constexpr UINT kIdleGraphicsReleaseDelayMs = 900;
+    constexpr UINT kIdleLayoutPollIntervalMs = 500;
     constexpr UINT kUpdateCheckInitialDelayMs = 20000;
     constexpr UINT kUpdateCheckIntervalMs = 6U * 60U * 60U * 1000U;
     constexpr UINT kHotkeyToggle = 1;
@@ -1536,6 +1540,36 @@ namespace
                     self->RestoreAfterSystemChange();
                     return 0;
                 }
+                if (wParam == kIdleLayoutPollTimerId)
+                {
+                    if (self->m_enabled && !self->m_layoutCacheEnabled)
+                    {
+                        self->m_layoutDirty = true;
+                        self->m_cachedForegroundWindow = nullptr;
+                        self->RenderLatest();
+                    }
+                    return 0;
+                }
+                if (wParam == kIdleGraphicsReleaseTimerId)
+                {
+                    KillTimer(hwnd, kIdleGraphicsReleaseTimerId);
+                    self->m_idleReleasePending = false;
+                    if (self->m_enabled)
+                    {
+                        // Recheck the current window stack before releasing the
+                        // GPU resources; an overlap may have appeared during the grace period.
+                        self->m_layoutDirty = true;
+                        self->m_cachedForegroundWindow = nullptr;
+                        self->RenderLatest();
+                        if (self->m_enabled && self->m_waitingForBlur &&
+                            (self->m_capture || self->m_compositor))
+                        {
+                            self->ReleaseGraphicsResources();
+                            Log(L"Idle grace period elapsed. GPU capture and compositor resources released.");
+                        }
+                    }
+                    return 0;
+                }
                 if (wParam == kUpdateCheckTimerId)
                 {
                     SetTimer(hwnd, kUpdateCheckTimerId, kUpdateCheckIntervalMs, nullptr);
@@ -1952,6 +1986,9 @@ catch {
 
         void ReleaseGraphicsResources() noexcept
         {
+            if (m_host)
+                KillTimer(m_host, kIdleGraphicsReleaseTimerId);
+            m_idleReleasePending = false;
             HideOverlay();
             m_compositor.reset();
             if (m_capture) m_capture->Stop();
@@ -1962,6 +1999,9 @@ catch {
         {
             m_enabled = false;
             m_waitingForBlur = false;
+            if (m_host)
+                KillTimer(m_host, kIdleLayoutPollTimerId);
+            m_idlePollScheduled = false;
             ReleaseGraphicsResources();
         }
 
@@ -2182,6 +2222,17 @@ catch {
                 return;
             }
 
+            if (m_idlePollScheduled)
+            {
+                KillTimer(m_host, kIdleLayoutPollTimerId);
+                m_idlePollScheduled = false;
+            }
+            if (m_idleReleasePending)
+            {
+                KillTimer(m_host, kIdleGraphicsReleaseTimerId);
+                m_idleReleasePending = false;
+            }
+
             if (m_waitingForBlur)
             {
                 m_waitingForBlur = false;
@@ -2225,10 +2276,37 @@ catch {
         void EnterNoBlurState() noexcept
         {
             HideOverlay();
-            if (m_capture || m_compositor)
+
+            if (m_layoutCacheEnabled)
             {
-                ReleaseGraphicsResources();
-                Log(L"No eligible blur target. GPU capture and compositor resources released.");
+                if (m_idlePollScheduled)
+                {
+                    KillTimer(m_host, kIdleLayoutPollTimerId);
+                    m_idlePollScheduled = false;
+                }
+            }
+            else if (!m_idlePollScheduled)
+            {
+                // If a WinEvent hook could not be installed, poll slowly only
+                // while idle so an overlap can still wake capture automatically.
+                m_idlePollScheduled = SetTimer(
+                    m_host, kIdleLayoutPollTimerId, kIdleLayoutPollIntervalMs, nullptr) != 0;
+                if (!m_idlePollScheduled)
+                    Log(L"Could not schedule fallback idle window-layout polling.");
+            }
+
+            if ((m_capture || m_compositor) && !m_idleReleasePending)
+            {
+                // Keep the current GPU session briefly while windows are dragged
+                // across one another. This avoids repeatedly destroying/recreating
+                // D3D and WGC resources during rapid overlap changes.
+                m_idleReleasePending = SetTimer(
+                    m_host, kIdleGraphicsReleaseTimerId, kIdleGraphicsReleaseDelayMs, nullptr) != 0;
+                if (!m_idleReleasePending)
+                {
+                    ReleaseGraphicsResources();
+                    Log(L"Could not schedule idle GPU release; resources were released immediately.");
+                }
             }
 
             if (!m_waitingForBlur)
@@ -2246,6 +2324,8 @@ catch {
             {
                 KillTimer(m_host, kCaptureRestartTimerId);
                 KillTimer(m_host, kUpdateCheckTimerId);
+                KillTimer(m_host, kIdleGraphicsReleaseTimerId);
+                KillTimer(m_host, kIdleLayoutPollTimerId);
             }
             if (m_updateThread.joinable())
                 m_updateThread.join();
@@ -2291,6 +2371,8 @@ catch {
         bool m_exitRequested{ false };
         bool m_restoreAfterSystemChange{ false };
         bool m_waitingForBlur{ false };
+        bool m_idleReleasePending{ false };
+        bool m_idlePollScheduled{ false };
         bool m_updateAvailable{ false };
         std::atomic<bool> m_updateCheckRunning{ false };
         std::thread m_updateThread;

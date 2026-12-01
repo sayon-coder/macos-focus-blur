@@ -111,3 +111,11 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Re-evaluate window geometry after foreground, move, create, hide, destroy and z-order events so overlap can wake capture automatically.
 - Keep pause/resume and suspend/display-change recovery separate from the idle/no-blur state.
 - Avoid showing an empty full-screen overlay before the first valid blurred frame is ready.
+
+ 
+## v1.0.0.42 — Idle-transition debounce and hook fallback
+
+- Add a short idle grace period before tearing down capture and GPU resources, avoiding repeated resource creation while windows are dragged through overlapping positions.
+- Recheck current window geometry at grace-period expiry before releasing resources.
+- Add a low-frequency idle layout poll only when one or more required WinEvent hooks cannot be installed.
+- Stop idle timers while paused, on resume, and during shutdown.
