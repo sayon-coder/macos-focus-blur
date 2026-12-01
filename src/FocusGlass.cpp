@@ -94,13 +94,19 @@ namespace
 
     BlurMode LoadBlurMode() noexcept
     {
-        DWORD storedMode = static_cast<DWORD>(BlurMode::FullDesktop);
+        // New installations default to overlap-only. An explicitly saved mode
+        // continues to take precedence, including FullDesktop.
+        DWORD storedMode = static_cast<DWORD>(BlurMode::OverlapOnly);
         DWORD size = sizeof(storedMode);
         if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\FocusGlass", L"BlurMode",
-            RRF_RT_REG_DWORD, nullptr, &storedMode, &size) == ERROR_SUCCESS &&
-            storedMode == static_cast<DWORD>(BlurMode::OverlapOnly))
-            return BlurMode::OverlapOnly;
-        return BlurMode::FullDesktop;
+            RRF_RT_REG_DWORD, nullptr, &storedMode, &size) == ERROR_SUCCESS)
+        {
+            if (storedMode == static_cast<DWORD>(BlurMode::FullDesktop))
+                return BlurMode::FullDesktop;
+            if (storedMode == static_cast<DWORD>(BlurMode::OverlapOnly))
+                return BlurMode::OverlapOnly;
+        }
+        return BlurMode::OverlapOnly;
     }
 
     bool SaveBlurMode(BlurMode mode) noexcept

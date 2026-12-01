@@ -43,7 +43,7 @@ CI package versions use the format `1.0.0.<GitHub Actions run number>`. A succes
 
 Blur strength has five levels. Level 1 is the default. The tray notification and menu show the current level. The selected level currently resets to Level 1 when the application restarts.
 
-The tray menu's **Blur mode** submenu offers two behaviours:
+The tray menu's **Blur mode** submenu offers two behaviours. **Overlap-only app blur is the default on first launch**; an explicitly selected mode is saved and restored on later launches:
 
 - **Full desktop blur:** the existing behaviour, which blurs the desktop backdrop while preserving the foreground window and independent side-by-side windows.
 - **Overlap-only app blur:** only an application window whose visible rectangle intersects an application window above it is blurred. Windows not covered by another app, covering windows, the taskbar, the top menu-bar safe area, and uncovered desktop remain sharp.
