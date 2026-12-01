@@ -9,7 +9,7 @@ The project currently targets the **primary display**. Normal application window
 ## Current build
 
 - **Application line:** 1.0.0
-- **Latest published CI package build:** 1.0.0.46
+- **Latest published CI package build:** 1.0.0.48
 - **Architecture:** Windows x64
 - **Latest release:** [Latest FocusGlass release](https://github.com/sayon-coder/macos-focus-blur/releases/latest)
 - **Latest successful Windows build:** [Windows x64 build workflow](https://github.com/sayon-coder/macos-focus-blur/actions/workflows/windows-build.yml)
@@ -27,6 +27,7 @@ CI package versions use the format `1.0.0.<GitHub Actions run number>`. A succes
 - **Protected UI regions:** Owned popups, Windows taskbars, and the top 30-pixel safe area are excluded from the blur. The top safe area preserves the custom macOS-style menu bar used on the developer's desktop.
 - **Click-through overlay:** The overlay does not take focus or block interaction with the applications underneath it.
 - **Adaptive capture lifecycle:** Window-event tracking remains active while idle, but Windows Graphics Capture and the GPU compositor are initialized only while an eligible blur target exists. When a blur target disappears, resources are released after a short grace period to avoid GPU recreation churn during window dragging. A low-frequency idle poll is used only if Windows event hooks cannot all be installed.
+- **Render-efficiency profiles:** Responsive follows the display's normal presentation cadence; Balanced caps compositor presentation at 30 FPS; Battery saver caps it at 20 FPS. The selected profile is persisted. These profiles limit GPU rendering/presentation work, not the incoming Windows Graphics Capture callback rate.
 - **Capture-loop protection:** The overlay is excluded from screen capture. FocusGlass refuses to start if Windows does not allow this protection.
 - **Sleep/display recovery:** FocusGlass releases graphics resources before system suspend and attempts to recreate capture and compositor resources after resume or a display-configuration change.
 - **Single-instance guard:** A named mutex prevents multiple FocusGlass overlays from running at once.
@@ -41,15 +42,23 @@ CI package versions use the format `1.0.0.<GitHub Actions run number>`. A succes
 | Increase blur strength | `Ctrl + Alt + Up` |
 | Decrease blur strength | `Ctrl + Alt + Down` |
 | Toggle between Full desktop blur and Overlap-only app blur | `Ctrl + Alt + M` |
+| Performance profile | Tray menu → Performance profile, or Settings |
 | Pause or resume | Left-click the FocusGlass tray icon |
 | Open the menu | Right-click the FocusGlass tray icon |
 
-Blur strength has five levels. Level 1 is the default. The tray notification and menu show the current level. The selected level currently resets to Level 1 when the application restarts.
+Blur strength has five levels. Level 1 is the default. The tray notification and menu show the current level. Blur strength currently resets to Level 1 when the application restarts.
+
+Performance profiles are persisted in HKCU\\Software\\FocusGlass:
+- **Responsive:** no additional application-side frame-rate cap; presentation remains synchronized with the display.
+- **Balanced:** at most 30 compositor presentations per second.
+- **Battery saver:** at most 20 compositor presentations per second.
+
+The profile limits expensive GPU blur/composite passes and presentation. Windows Graphics Capture itself may continue delivering frames at its normal rate.
 
 The tray menu's **Blur mode** submenu offers two behaviours. Press **Ctrl + Alt + M** at any time to switch between them; the tray menu also shows the currently selected mode. **Overlap-only app blur is the default on first launch**; an explicitly selected mode is saved and restored on later launches:
 
 - **Full desktop blur:** the existing behaviour, which blurs the desktop backdrop while preserving the foreground window and independent side-by-side windows.
-- **Overlap-only app blur:** only the actually visible portions of application windows covered by another application window are blurred. The layout walks windows front-to-back and subtracts visible regions above each window, so an obscured middle window cannot incorrectly cover pixels visible from a lower window. Uncovered desktop, the taskbar, owned popups and the top menu-bar safe area remain sharp.
+- **Overlap-only app blur:** only the actually visible portions of application windows covered by another application window are blurred. The layout walks windows front-to-back and subtracts visible regions above each window, so an obscured middle window cannot incorrectly cover pixels visible from a lower window. Uncovered desktop, taskbars, owned popups, utility windows, recognized shell flyouts and the top menu-bar safe area remain sharp.
 
 The selected blur mode is saved in the current user's HKCU\\Software\\FocusGlass registry settings and survives restarts. Window movement, visibility and z-order changes trigger a layout refresh. Overlap-only rendering uses a bounded region budget; if a mask exceeds that limit, FocusGlass skips the effect rather than silently blurring windows that should remain sharp.
 
