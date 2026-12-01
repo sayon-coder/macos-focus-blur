@@ -579,6 +579,19 @@ namespace
         return UpdateDirectory() / L"pending-build.txt";
     }
 
+    std::string ToAsciiString(const std::wstring& value)
+    {
+        std::string result;
+        result.reserve(value.size());
+        for (wchar_t character : value)
+        {
+            if (character < 0 || character > 0x7F)
+                throw std::runtime_error("The release tag contains a non-ASCII character.");
+            result.push_back(static_cast<char>(character));
+        }
+        return result;
+    }
+
     struct UpdateCheckResult
     {
         bool available{ false };
@@ -610,7 +623,7 @@ namespace
         std::filesystem::create_directories(updateDir);
         const auto stagedPath = StagedUpdatePath();
         const auto markerPath = UpdateMarkerPath();
-        const std::string tagBytes(latestTag.begin(), latestTag.end());
+        const std::string tagBytes = ToAsciiString(latestTag);
 
         std::string stagedTag;
         {
