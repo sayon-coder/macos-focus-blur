@@ -70,6 +70,7 @@ namespace
     constexpr UINT kHotkeyExit = 2;
     constexpr UINT kHotkeyIncreaseBlur = 3;
     constexpr UINT kHotkeyDecreaseBlur = 4;
+    constexpr UINT kHotkeyToggleBlurMode = 5;
     constexpr UINT kMenuToggle = 1001;
     constexpr UINT kMenuExit = 1002;
     constexpr UINT kMenuIncreaseBlur = 1003;
@@ -1391,6 +1392,8 @@ namespace
                 L"Ctrl+Alt+Up blur-increase hotkey");
             RegisterAppHotKey(m_host, kHotkeyDecreaseBlur, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_DOWN,
                 L"Ctrl+Alt+Down blur-decrease hotkey");
+            RegisterAppHotKey(m_host, kHotkeyToggleBlurMode, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M',
+                L"Ctrl+Alt+M blur-mode toggle hotkey");
 
             m_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                 nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -1473,6 +1476,7 @@ namespace
                 else if (wParam == kHotkeyExit) { self->m_exitRequested = true; DestroyWindow(hwnd); }
                 else if (wParam == kHotkeyIncreaseBlur) self->AdjustBlur(+1);
                 else if (wParam == kHotkeyDecreaseBlur) self->AdjustBlur(-1);
+                else if (wParam == kHotkeyToggleBlurMode) self->ToggleBlurMode();
                 return 0;
             case WM_COMMAND:
                 if (LOWORD(wParam) == kMenuToggle) self->Toggle();
@@ -1654,7 +1658,7 @@ namespace
                     (m_blurMode == BlurMode::OverlapOnly ? MF_CHECKED : 0);
                 AppendMenuW(blurModeMenu, fullModeFlags, kMenuModeFullDesktop, L"Full desktop blur");
                 AppendMenuW(blurModeMenu, overlapModeFlags, kMenuModeOverlapOnly, L"Overlap-only app blur");
-                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(blurModeMenu), L"Blur mode");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(blurModeMenu), L"Blur mode (Ctrl+Alt+M)");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             }
 
@@ -1894,6 +1898,14 @@ catch {
                 MessageBoxW(m_host, message.c_str(), L"FocusGlass startup setting",
                     MB_ICONERROR | MB_OK);
             }
+        }
+
+        void ToggleBlurMode()
+        {
+            const BlurMode nextMode = m_blurMode == BlurMode::OverlapOnly
+                ? BlurMode::FullDesktop
+                : BlurMode::OverlapOnly;
+            SetBlurMode(nextMode);
         }
 
         void SetBlurMode(BlurMode mode)
@@ -2184,6 +2196,7 @@ catch {
             UnregisterHotKey(m_host, kHotkeyExit);
             UnregisterHotKey(m_host, kHotkeyIncreaseBlur);
             UnregisterHotKey(m_host, kHotkeyDecreaseBlur);
+            UnregisterHotKey(m_host, kHotkeyToggleBlurMode);
             if (m_tray.hWnd) Shell_NotifyIconW(NIM_DELETE, &m_tray);
             if (m_overlay) DestroyWindow(m_overlay);
             if (m_host) DestroyWindow(m_host);
