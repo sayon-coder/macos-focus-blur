@@ -1357,19 +1357,6 @@ namespace
             return layout;
         }
 
-        // Preserve owned dialogs, utility windows, Start/Search and Quick Settings
-        // surfaces above any blurred app. The overlay is topmost, so these regions
-        // must be transparent in its mask or shell UI would be blurred underneath.
-        ProtectedSurfaceContext protectedContext{ &layout.clearRegions };
-        EnumWindows(EnumProtectedTransientSurfaces, reinterpret_cast<LPARAM>(&protectedContext));
-        if (layout.clearRegions.size() > kMaxOverlapRegions)
-        {
-            Log(L"OVERLAP_LAYOUT skipped: protected-surface mask exceeded the safe region limit.");
-            layout.blurRegions.clear();
-            layout.clearRegions.clear();
-            return layout;
-        }
-
         // Preserve the Windows taskbar and secondary taskbars.
         struct TaskbarContext { std::vector<RECT>* regions; } taskbarContext{ &layout.clearRegions };
         EnumWindows([](HWND hwnd, LPARAM param) -> BOOL
