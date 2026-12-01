@@ -101,3 +101,13 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Increase the full-desktop clear-mask budget to match the compositor's 128-rectangle constant-buffer capacity and reject oversized layouts safely.
 - Remove verbose per-window diagnostics that recorded window titles, process names, handles and screen coordinates from normal logs.
 - Validate all embedded HLSL shader entrypoints with the Windows SDK shader compiler before the native application build.
+
+ 
+## v1.0.0.41 — Demand-driven capture and compositor lifecycle
+
+- Keep lightweight WinEvent hooks active while the application is enabled.
+- Initialize Windows Graphics Capture and the GPU compositor only when the current window layout contains a blur target.
+- Release capture frames, capture session, compositor surfaces and overlay visibility when no blur target remains.
+- Re-evaluate window geometry after foreground, move, create, hide, destroy and z-order events so overlap can wake capture automatically.
+- Keep pause/resume and suspend/display-change recovery separate from the idle/no-blur state.
+- Avoid showing an empty full-screen overlay before the first valid blurred frame is ready.

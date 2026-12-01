@@ -1396,11 +1396,6 @@ namespace
             if (!m_layoutCacheEnabled)
                 Log(L"One or more window event hooks could not be installed; using per-frame window detection.");
 
-            m_capture = std::make_shared<CaptureEngine>(m_host);
-            m_capture->Start(m_monitor);
-            m_compositor = std::make_unique<focusglass::GpuCompositor>(
-                m_capture->Device(), m_capture->Context(), m_overlay,
-                m_monitor.width, m_monitor.height);
             AddTrayIcon();
             if (IsWinGetManagedInstall())
             {
@@ -1411,8 +1406,9 @@ namespace
                 Log(L"Could not schedule the automatic update check.");
             }
             m_enabled = true;
+            m_waitingForBlur = false;
             ShowOverlay();
-            Log(L"FocusGlass v1.0.0 started. GPU Gaussian blur and DirectComposition are active; blur level defaults to 1/5.");
+            Log(L"FocusGlass v1.0.0 started. Window tracking is active; GPU capture starts only while a blur target exists.");
 
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0)
@@ -1515,6 +1511,7 @@ namespace
             case kErrorMessage:
                 self->HideOverlay();
                 self->m_enabled = false;
+                self->m_waitingForBlur = false;
                 self->m_compositor.reset();
                 if (self->m_capture) self->m_capture->Stop();
                 self->m_capture.reset();
@@ -1953,13 +1950,78 @@ catch {
             Shell_NotifyIconW(NIM_MODIFY, &notification);
         }
 
-        void StopGraphicsResources() noexcept
+        void ReleaseGraphicsResources() noexcept
         {
-            m_enabled = false;
             HideOverlay();
             m_compositor.reset();
             if (m_capture) m_capture->Stop();
             m_capture.reset();
+        }
+
+        void StopGraphicsResources() noexcept
+        {
+            m_enabled = false;
+            m_waitingForBlur = false;
+            ReleaseGraphicsResources();
+        }
+
+        bool EnsureGraphicsResources()
+        {
+            if (m_capture && m_compositor)
+                return true;
+
+            // Recover cleanly from a partially initialized capture/compositor pair.
+            m_compositor.reset();
+            if (m_capture)
+            {
+                m_capture->Stop();
+                m_capture.reset();
+            }
+
+            try
+            {
+                m_capture = std::make_shared<CaptureEngine>(m_host);
+                m_capture->Start(m_monitor);
+                m_compositor = std::make_unique<focusglass::GpuCompositor>(
+                    m_capture->Device(), m_capture->Context(), m_overlay,
+                    m_monitor.width, m_monitor.height);
+                Log(L"GPU capture and compositor started for an active blur target.");
+                return true;
+            }
+            catch (const winrt::hresult_error& error)
+            {
+                m_compositor.reset();
+                if (m_capture) m_capture->Stop();
+                m_capture.reset();
+                m_enabled = false;
+                m_waitingForBlur = false;
+                HideOverlay();
+                Log(std::wstring(L"Could not initialize GPU capture: ") + error.message().c_str());
+                UpdateTrayTip(L"FocusGlass - could not initialize GPU capture; see log");
+            }
+            catch (const std::exception& error)
+            {
+                m_compositor.reset();
+                if (m_capture) m_capture->Stop();
+                m_capture.reset();
+                m_enabled = false;
+                m_waitingForBlur = false;
+                HideOverlay();
+                Log(std::wstring(L"Could not initialize GPU capture: ") + winrt::to_hstring(error.what()).c_str());
+                UpdateTrayTip(L"FocusGlass - could not initialize GPU capture; see log");
+            }
+            catch (...)
+            {
+                m_compositor.reset();
+                if (m_capture) m_capture->Stop();
+                m_capture.reset();
+                m_enabled = false;
+                m_waitingForBlur = false;
+                HideOverlay();
+                Log(L"Could not initialize GPU capture due to an unknown error.");
+                UpdateTrayTip(L"FocusGlass - could not initialize GPU capture; see log");
+            }
+            return false;
         }
 
         void HandleSystemSuspend() noexcept
@@ -2008,11 +2070,7 @@ catch {
         {
             if (m_enabled)
             {
-                m_enabled = false;
-                HideOverlay();
-                m_compositor.reset();
-                if (m_capture) m_capture->Stop();
-                m_capture.reset();
+                StopGraphicsResources();
                 UpdateTrayTip(L"FocusGlass - paused (Ctrl+Alt+B to resume)");
                 return;
             }
@@ -2025,33 +2083,23 @@ catch {
                 m_monitor = GetPrimaryMonitor();
                 m_layoutDirty = true;
                 m_cachedForegroundWindow = nullptr;
-                m_capture = std::make_shared<CaptureEngine>(m_host);
-                m_capture->Start(m_monitor);
-                m_compositor = std::make_unique<focusglass::GpuCompositor>(
-                    m_capture->Device(), m_capture->Context(), m_overlay,
-                    m_monitor.width, m_monitor.height);
+                m_waitingForBlur = false;
                 m_enabled = true;
                 ShowOverlay();
-                UpdateTrayTip(L"FocusGlass - GPU blur active (Ctrl+Alt+B to pause)");
+
+                if (m_enabled && !m_waitingForBlur && m_capture)
+                    UpdateTrayTip(L"FocusGlass - GPU blur active (Ctrl+Alt+B to pause)");
             }
-            catch (const std::exception& e)
+            catch (const std::exception& error)
             {
-                m_compositor.reset();
-                if (m_capture) m_capture->Stop();
-                m_capture.reset();
-                m_enabled = false;
-                HideOverlay();
-                Log(std::wstring(L"Could not resume GPU blur: ") + winrt::to_hstring(e.what()).c_str());
+                StopGraphicsResources();
+                Log(std::wstring(L"Could not resume FocusGlass: ") + winrt::to_hstring(error.what()).c_str());
                 UpdateTrayTip(L"FocusGlass - could not resume; see log");
             }
             catch (...)
             {
-                m_compositor.reset();
-                if (m_capture) m_capture->Stop();
-                m_capture.reset();
-                m_enabled = false;
-                HideOverlay();
-                Log(L"Could not resume GPU blur due to an unknown error.");
+                StopGraphicsResources();
+                Log(L"Could not resume FocusGlass due to an unknown error.");
                 UpdateTrayTip(L"FocusGlass - could not resume; see log");
             }
         }
@@ -2059,9 +2107,10 @@ catch {
         void ShowOverlay()
         {
             if (!m_overlay) return;
-            ShowWindow(m_overlay, SW_SHOWNOACTIVATE);
+            // Keep the transparent host positioned/topmost, but do not show it
+            // until a valid blur frame has actually been composited.
             SetWindowPos(m_overlay, HWND_TOPMOST, m_monitor.bounds.left, m_monitor.bounds.top,
-                m_monitor.width, m_monitor.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                m_monitor.width, m_monitor.height, SWP_NOACTIVATE);
             RenderLatest();
         }
 
@@ -2072,11 +2121,7 @@ catch {
 
         void RenderLatest()
         {
-            if (!m_enabled || !m_capture || !m_compositor || !m_overlay)
-                return;
-
-            std::shared_ptr<CaptureEngine::FrameSnapshot> frame;
-            if (!m_capture->GetLatestFrame(frame) || !frame || frame->texture.get() == nullptr)
+            if (!m_enabled || !m_overlay)
                 return;
 
             const bool overlapOnly = m_blurMode == BlurMode::OverlapOnly;
@@ -2088,7 +2133,9 @@ catch {
                 if (!foreground || foreground == m_host || foreground == m_overlay ||
                     foreground == GetShellWindow())
                 {
-                    HideOverlay();
+                    m_layoutDirty = true;
+                    m_cachedForegroundWindow = nullptr;
+                    EnterNoBlurState();
                     return;
                 }
 
@@ -2099,14 +2146,14 @@ catch {
                     // Never apply full-desktop mode when focus is elsewhere.
                     m_layoutDirty = true;
                     m_cachedForegroundWindow = nullptr;
-                    HideOverlay();
+                    EnterNoBlurState();
                     return;
                 }
             }
 
             // Window geometry and z-order change far less often than captured
-            // desktop frames. Rebuild on relevant WinEvents, a mode change, or
-            // (for full-desktop mode) a foreground/window-bounds change.
+            // frames. Calculate the mask even when capture is stopped so that
+            // lightweight WinEvents can wake the renderer when a blur target appears.
             if (!m_layoutCacheEnabled || m_layoutDirty ||
                 m_cachedBlurMode != m_blurMode ||
                 (!overlapOnly && (m_cachedForegroundWindow != foreground ||
@@ -2131,36 +2178,63 @@ catch {
             const WindowLayout& layout = m_cachedLayout;
             if (!layout.shouldBlur)
             {
-                HideOverlay();
+                EnterNoBlurState();
                 return;
             }
 
+            if (m_waitingForBlur)
+            {
+                m_waitingForBlur = false;
+                UpdateTrayTip(L"FocusGlass - blur target detected; starting GPU capture");
+            }
+
+            if (!EnsureGraphicsResources())
+                return;
+
+            std::shared_ptr<CaptureEngine::FrameSnapshot> frame;
+            if (!m_capture->GetLatestFrame(frame) || !frame || frame->texture.get() == nullptr)
+                return;
+
             try
             {
-                // The retained WGC frame keeps the source texture valid until the GPU copy completes.
+                // The retained WGC frame keeps the source texture valid until CopyResource completes.
                 m_compositor->Render(frame->texture.get(), m_monitor.bounds, layout.clearRegions,
                     m_blurLevel->load(std::memory_order_relaxed), layout.blurRegions);
                 ShowWindow(m_overlay, SW_SHOWNOACTIVATE);
             }
-            catch (const winrt::hresult_error& e)
+            catch (const winrt::hresult_error& error)
             {
-                Log(std::wstring(L"GPU compositor failed: ") + e.message().c_str());
-                HideOverlay();
-                m_enabled = false;
-                m_compositor.reset();
-                if (m_capture) m_capture->Stop();
-                m_capture.reset();
+                Log(std::wstring(L"GPU compositor failed: ") + error.message().c_str());
+                StopGraphicsResources();
                 UpdateTrayTip(L"FocusGlass - stopped after GPU error; see log");
             }
-            catch (const std::exception& e)
+            catch (const std::exception& error)
             {
-                Log(std::wstring(L"GPU compositor failed: ") + winrt::to_hstring(e.what()).c_str());
-                HideOverlay();
-                m_enabled = false;
-                m_compositor.reset();
-                if (m_capture) m_capture->Stop();
-                m_capture.reset();
+                Log(std::wstring(L"GPU compositor failed: ") + winrt::to_hstring(error.what()).c_str());
+                StopGraphicsResources();
                 UpdateTrayTip(L"FocusGlass - stopped after GPU error; see log");
+            }
+            catch (...)
+            {
+                Log(L"GPU compositor failed with an unknown error.");
+                StopGraphicsResources();
+                UpdateTrayTip(L"FocusGlass - stopped after GPU error; see log");
+            }
+        }
+
+        void EnterNoBlurState() noexcept
+        {
+            HideOverlay();
+            if (m_capture || m_compositor)
+            {
+                ReleaseGraphicsResources();
+                Log(L"No eligible blur target. GPU capture and compositor resources released.");
+            }
+
+            if (!m_waitingForBlur)
+            {
+                m_waitingForBlur = true;
+                UpdateTrayTip(L"FocusGlass - enabled; waiting for a blur target");
             }
         }
 
@@ -2216,6 +2290,7 @@ catch {
         bool m_shutdown{ false };
         bool m_exitRequested{ false };
         bool m_restoreAfterSystemChange{ false };
+        bool m_waitingForBlur{ false };
         bool m_updateAvailable{ false };
         std::atomic<bool> m_updateCheckRunning{ false };
         std::thread m_updateThread;
