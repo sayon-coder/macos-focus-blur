@@ -145,7 +145,7 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Add a Windows-native geometry test executable covering center subtraction, full occlusion, edge-touching, half coverage and multiple overlapping occluders.
 - Run geometry tests and shader compilation before the application build in the local build script and GitHub Actions.
 
-## v1.0.0.48 — Adaptive render profiles and protected overlap surfaces
+## v1.0.0.49 — Adaptive render profiles and protected overlap surfaces
 
 - Add persistent **Responsive**, **Balanced (30 FPS)** and **Battery saver (20 FPS)** render profiles. Profiles cap compositor presentation work; they do not claim to change the Windows Graphics Capture callback rate.
 - Expose the performance profile in the tray menu and native settings control center.
