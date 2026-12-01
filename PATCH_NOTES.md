@@ -127,3 +127,12 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Replace the 25 independent texture samples per blur pass with 13 bilinear-paired sample positions, preserving the symmetric 25-tap Gaussian kernel mathematically.
 - Use separate cached horizontal and vertical blur constant buffers, eliminating per-frame blur-kernel updates.
 - Lazily cache one render-target view per swap-chain back buffer rather than creating a COM render-target view on every frame.
+
+ 
+## v1.0.0.44 — Native settings control center and tray identity
+
+- Replace the generic Windows application tray glyph with a compact FocusGlass glass-mark icon drawn once at startup.
+- Add an on-demand native dark settings window with blur-mode cards, a 1–5 blur-strength slider, startup toggle, pause/resume and update actions.
+- Add an always-visible shortcut reference in the settings window.
+- Keep the settings surface crisp by suspending the compositor while settings are open; re-evaluate the desktop layout when the window closes.
+- Keep the application tray-based when settings are closed. No WebView, Electron or persistent animation loop is introduced.

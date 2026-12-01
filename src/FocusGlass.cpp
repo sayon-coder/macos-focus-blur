@@ -57,6 +57,7 @@ namespace
 
     constexpr wchar_t kAppClass[] = L"FocusGlass.HiddenHost";
     constexpr wchar_t kOverlayClass[] = L"FocusGlass.DesktopOverlay";
+    constexpr wchar_t kSettingsClass[] = L"FocusGlass.SettingsWindow";
     constexpr UINT kTrayMessage = WM_APP + 10;
     constexpr UINT kNewFrameMessage = WM_APP + 11;
     constexpr UINT kRefreshMaskMessage = WM_APP + 12;
@@ -85,6 +86,7 @@ namespace
     constexpr UINT kMenuInstallUpdate = 1007;
     constexpr UINT kMenuModeFullDesktop = 1008;
     constexpr UINT kMenuModeOverlapOnly = 1009;
+    constexpr UINT kMenuSettings = 1010;
     constexpr UINT kWdaExcludeFromCapture = 0x00000011;
     constexpr int kTopSafeAreaPx = 30;       // Keeps the user's macOS-style top bar clear.
     constexpr int kMinBlurLevel = 1;
@@ -1374,6 +1376,7 @@ namespace
             m_blurMode = LoadBlurMode();
             RegisterHostWindow();
             RegisterOverlayWindow();
+            RegisterSettingsWindowClass();
 
             // A capture-excluded overlay is mandatory. If Windows refuses this, do not show it.
             if (!SetWindowDisplayAffinity(m_overlay, kWdaExcludeFromCapture))
@@ -1479,6 +1482,7 @@ namespace
                 else if (LOWORD(wParam) == kMenuStartup) self->ToggleStartupSetting();
                 else if (LOWORD(wParam) == kMenuCheckUpdates) self->StartUpdateCheck();
                 else if (LOWORD(wParam) == kMenuInstallUpdate) self->InstallUpdateAndRestart();
+                else if (LOWORD(wParam) == kMenuSettings) self->ShowSettingsWindow();
                 return 0;
             case kTrayMessage:
                 if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) self->ShowTrayMenu();
@@ -1487,6 +1491,7 @@ namespace
             case kUpdateReadyMessage:
             {
                 self->m_updateAvailable = true;
+                self->InvalidateSettingsWindow();
                 std::wstring updateTag;
                 {
                     std::lock_guard<std::mutex> lock(self->m_updateStateMutex);
@@ -1644,6 +1649,98 @@ namespace
             g_overlayWindow = m_overlay;
         }
 
+        static HICON CreateFocusGlassTrayIcon()
+        {
+            constexpr int size = 32;
+            HDC screen = GetDC(nullptr);
+            if (!screen)
+                return nullptr;
+
+            HDC colorDc = CreateCompatibleDC(screen);
+            HBITMAP colorBitmap = CreateCompatibleBitmap(screen, size, size);
+            HDC maskDc = CreateCompatibleDC(screen);
+            HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, nullptr);
+            if (!colorDc || !colorBitmap || !maskDc || !maskBitmap)
+            {
+                if (colorBitmap) DeleteObject(colorBitmap);
+                if (maskBitmap) DeleteObject(maskBitmap);
+                if (colorDc) DeleteDC(colorDc);
+                if (maskDc) DeleteDC(maskDc);
+                ReleaseDC(nullptr, screen);
+                return nullptr;
+            }
+
+            HGDIOBJ oldColorBitmap = SelectObject(colorDc, colorBitmap);
+            HGDIOBJ oldMaskBitmap = SelectObject(maskDc, maskBitmap);
+
+            RECT full{ 0, 0, size, size };
+            HBRUSH background = CreateSolidBrush(RGB(14, 25, 38));
+            FillRect(colorDc, &full, background);
+            DeleteObject(background);
+
+            HBRUSH iconFill = CreateSolidBrush(RGB(20, 48, 68));
+            HPEN iconBorder = CreatePen(PS_SOLID, 2, RGB(88, 205, 238));
+            HGDIOBJ oldBrush = SelectObject(colorDc, iconFill);
+            HGDIOBJ oldPen = SelectObject(colorDc, iconBorder);
+            RoundRect(colorDc, 2, 2, 30, 30, 9, 9);
+
+            // Two offset translucent-looking panes form a compact glass mark.
+            HBRUSH paneFill = CreateSolidBrush(RGB(35, 90, 120));
+            HPEN panePen = CreatePen(PS_SOLID, 1, RGB(174, 232, 248));
+            SelectObject(colorDc, paneFill);
+            SelectObject(colorDc, panePen);
+            RoundRect(colorDc, 8, 9, 21, 24, 4, 4);
+            RoundRect(colorDc, 14, 6, 25, 20, 4, 4);
+
+            SelectObject(colorDc, oldBrush);
+            SelectObject(colorDc, oldPen);
+            DeleteObject(paneFill);
+            DeleteObject(panePen);
+            DeleteObject(iconFill);
+            DeleteObject(iconBorder);
+
+            // The monochrome mask keeps the outside of the rounded icon transparent.
+            HBRUSH maskWhite = CreateSolidBrush(RGB(255, 255, 255));
+            HBRUSH maskBlack = CreateSolidBrush(RGB(0, 0, 0));
+            HPEN maskPen = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
+            FillRect(maskDc, &full, maskWhite);
+            oldBrush = SelectObject(maskDc, maskBlack);
+            oldPen = SelectObject(maskDc, maskPen);
+            RoundRect(maskDc, 2, 2, 30, 30, 9, 9);
+            SelectObject(maskDc, oldBrush);
+            SelectObject(maskDc, oldPen);
+            DeleteObject(maskWhite);
+            DeleteObject(maskBlack);
+            DeleteObject(maskPen);
+
+            ICONINFO iconInfo{};
+            iconInfo.fIcon = TRUE;
+            iconInfo.hbmColor = colorBitmap;
+            iconInfo.hbmMask = maskBitmap;
+            HICON icon = CreateIconIndirect(&iconInfo);
+
+            SelectObject(colorDc, oldColorBitmap);
+            SelectObject(maskDc, oldMaskBitmap);
+            DeleteObject(colorBitmap);
+            DeleteObject(maskBitmap);
+            DeleteDC(colorDc);
+            DeleteDC(maskDc);
+            ReleaseDC(nullptr, screen);
+            return icon;
+        }
+
+        void RegisterSettingsWindowClass()
+        {
+            WNDCLASSEXW wc{ sizeof(wc) };
+            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = SettingsWndProc;
+            wc.hInstance = m_instance;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = kSettingsClass;
+            if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+                throw std::runtime_error("Could not register the FocusGlass settings window class.");
+        }
+
         void AddTrayIcon()
         {
             m_tray = {};
@@ -1652,8 +1749,9 @@ namespace
             m_tray.uID = 1;
             m_tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             m_tray.uCallbackMessage = kTrayMessage;
-            m_tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-            wcscpy_s(m_tray.szTip, L"FocusGlass - active (Ctrl+Alt+B to pause)");
+            m_ownedTrayIcon = CreateFocusGlassTrayIcon();
+            m_tray.hIcon = m_ownedTrayIcon ? m_ownedTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
+            wcscpy_s(m_tray.szTip, L"FocusGlass - ready (Ctrl+Alt+B to pause)");
             Shell_NotifyIconW(NIM_ADD, &m_tray);
         }
 
@@ -1683,6 +1781,9 @@ namespace
                 AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(blurModeMenu), L"Blur mode (Ctrl+Alt+M)");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             }
+
+            AppendMenuW(menu, MF_STRING, kMenuSettings, L"Settings...");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
             const int level = m_blurLevel->load(std::memory_order_relaxed);
             const UINT increaseFlags = MF_STRING | (level >= kMaxBlurLevel ? MF_GRAYED : 0);
@@ -1905,6 +2006,7 @@ catch {
                 Log(enable
                     ? L"Automatic startup enabled for the current Windows user."
                     : L"Automatic startup disabled for the current Windows user.");
+                InvalidateSettingsWindow();
             }
             catch (const winrt::hresult_error& error)
             {
@@ -1943,11 +2045,25 @@ catch {
             const wchar_t* modeName = mode == BlurMode::OverlapOnly
                 ? L"Overlap-only app blur"
                 : L"Full desktop blur";
-            UpdateTrayTip((std::wstring(L"FocusGlass - ") + modeName).c_str());
-            ShowBlurNotification(modeName);
+mode settings invalidation                RenderLatest();
+        }
 
-            if (m_enabled)
-                RenderLatest();
+        void SetBlurLevel(int requestedLevel)
+        {
+            const int current = m_blurLevel->load(std::memory_order_relaxed);
+            const int next = std::clamp(requestedLevel, kMinBlurLevel, kMaxBlurLevel);
+            if (next == current)
+                return;
+
+            m_blurLevel->store(next, std::memory_order_relaxed);
+            const std::wstring status = L"FocusGlass - " + std::to_wstring(next) +
+                L"/5 blur (Ctrl+Alt+Up/Down)";
+            UpdateTrayTip(status.c_str());
+
+            const std::wstring message = L"Blur strength: " + std::to_wstring(next) + L"/5";
+            ShowBlurNotification(message.c_str());
+            Log(L"Blur strength changed to " + std::to_wstring(next) + L"/5.");
+            InvalidateSettingsWindow();
         }
 
         void AdjustBlur(int delta)
@@ -1961,15 +2077,7 @@ catch {
                     : L"Minimum blur strength reached.");
                 return;
             }
-
-            m_blurLevel->store(next, std::memory_order_relaxed);
-            const std::wstring status = L"FocusGlass - " + std::to_wstring(next) +
-                L"/5 blur (Ctrl+Alt+Up/Down)";
-            UpdateTrayTip(status.c_str());
-
-            const std::wstring message = L"Blur strength: " + std::to_wstring(next) + L"/5";
-            ShowBlurNotification(message.c_str());
-            Log(L"Blur strength changed to " + std::to_wstring(next) + L"/10.");
+            SetBlurLevel(next);
         }
 
         void ShowBlurNotification(const wchar_t* message)
@@ -1999,6 +2107,7 @@ catch {
         {
             m_enabled = false;
             m_waitingForBlur = false;
+            InvalidateSettingsWindow();
             if (m_host)
                 KillTimer(m_host, kIdleLayoutPollTimerId);
             m_idlePollScheduled = false;
@@ -2125,6 +2234,7 @@ catch {
                 m_cachedForegroundWindow = nullptr;
                 m_waitingForBlur = false;
                 m_enabled = true;
+                InvalidateSettingsWindow();
                 ShowOverlay();
 
                 if (m_enabled && !m_waitingForBlur && m_capture)
@@ -2163,8 +2273,14 @@ catch {
         {
             if (!m_enabled || !m_overlay)
                 return;
+            if (m_settingsWindowOpen)
+            {
+                HideOverlay();
+                return;
+            }
 
-            const bool overlapOnly = m_blurMode == BlurMode::OverlapOnly;
+            const bool overlapOnly
+ = m_blurMode == BlurMode::OverlapOnly;
             HWND foreground = GetForegroundWindow();
             RECT foregroundRect{};
 
@@ -2316,6 +2432,421 @@ catch {
             }
         }
 
+        static void DrawSettingsPanel(HDC dc, const RECT& rect,
+            COLORREF fill, COLORREF border)
+        {
+            HBRUSH brush = CreateSolidBrush(fill);
+            HPEN pen = CreatePen(PS_SOLID, 1, border);
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 14, 14);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(brush);
+            DeleteObject(pen);
+        }
+
+        static void DrawSettingsText(HDC dc, const wchar_t* text, RECT rect,
+            COLORREF color, HFONT font, UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT)
+        {
+            SetTextColor(dc, color);
+            SetBkMode(dc, TRANSPARENT);
+            HGDIOBJ oldFont = SelectObject(dc, font);
+            DrawTextW(dc, text, -1, &rect, format);
+            SelectObject(dc, oldFont);
+        }
+
+        void PaintSettingsWindow(HWND hwnd)
+        {
+            PAINTSTRUCT paint{};
+            HDC target = BeginPaint(hwnd, &paint);
+            if (!target)
+                return;
+
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            const int width = client.right - client.left;
+            const int height = client.bottom - client.top;
+            HDC buffer = CreateCompatibleDC(target);
+            HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1, width), std::max(1, height));
+            if (!buffer || !bitmap)
+            {
+                if (bitmap) DeleteObject(bitmap);
+                if (buffer) DeleteDC(buffer);
+                EndPaint(hwnd, &paint);
+                return;
+            }
+
+            HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+            const COLORREF background = RGB(12, 18, 27);
+            const COLORREF surface = RGB(20, 29, 41);
+            const COLORREF surfaceAlt = RGB(23, 35, 49);
+            const COLORREF border = RGB(43, 59, 77);
+            const COLORREF accent = RGB(86, 202, 236);
+            const COLORREF accentFill = RGB(19, 53, 72);
+            const COLORREF text = RGB(231, 239, 248);
+            const COLORREF muted = RGB(143, 160, 179);
+            const COLORREF green = RGB(89, 210, 174);
+
+            HBRUSH backgroundBrush = CreateSolidBrush(background);
+            FillRect(buffer, &client, backgroundBrush);
+            DeleteObject(backgroundBrush);
+
+            HFONT titleFont = CreateFontW(-25, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            HFONT sectionFont = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            HFONT bodyFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            HFONT smallFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECISION, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+
+            RECT iconCard{ 24, 22, 64, 62 };
+            DrawSettingsPanel(buffer, iconCard, accentFill, accent);
+            HPEN markPen = CreatePen(PS_SOLID, 2, RGB(193, 237, 249));
+            HGDIOBJ oldPen = SelectObject(buffer, markPen);
+            HGDIOBJ oldBrush = SelectObject(buffer, GetStockObject(HOLLOW_BRUSH));
+            RoundRect(buffer, 33, 34, 48, 52, 5, 5);
+            RoundRect(buffer, 41, 29, 56, 46, 5, 5);
+            SelectObject(buffer, oldPen);
+            SelectObject(buffer, oldBrush);
+            DeleteObject(markPen);
+
+            DrawSettingsText(buffer, L"FOCUSGLASS", RECT{ 80, 20, 360, 50 }, text, titleFont);
+            DrawSettingsText(buffer, L"Desktop focus control center", RECT{ 82, 49, 360, 68 },
+                muted, smallFont);
+
+            const wchar_t* stateText = m_enabled ? L"ENABLED" : L"PAUSED";
+            HBRUSH stateBrush = CreateSolidBrush(m_enabled ? green : muted);
+            RECT dotRect{ width - 132, 34, width - 122, 44 };
+            Ellipse(buffer, dotRect.left, dotRect.top, dotRect.right, dotRect.bottom);
+            DeleteObject(stateBrush);
+            DrawSettingsText(buffer, stateText, RECT{ width - 112, 27, width - 24, 52 },
+                m_enabled ? green : muted, sectionFont, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+
+            DrawSettingsText(buffer, L"BLUR MODE", RECT{ 24, 82, 220, 101 }, muted, sectionFont);
+            const int center = width / 2;
+            const RECT fullCard{ 24, 108, center - 8, 198 };
+            const RECT overlapCard{ center + 8, 108, width - 24, 198 };
+            const bool fullSelected = m_blurMode == BlurMode::FullDesktop;
+            DrawSettingsPanel(buffer, fullCard,
+                fullSelected ? accentFill : surface,
+                fullSelected ? accent : border);
+            DrawSettingsPanel(buffer, overlapCard,
+                fullSelected ? surface : accentFill,
+                fullSelected ? border : accent);
+
+            DrawSettingsText(buffer, L"FULL DESKTOP", RECT{ 42, 122, center - 24, 145 },
+                fullSelected ? accent : text, sectionFont);
+            DrawSettingsText(buffer, L"Blur the desktop behind the focused app.",
+                RECT{ 42, 151, center - 24, 185 }, muted, smallFont, DT_WORDBREAK | DT_TOP);
+            DrawSettingsText(buffer, L"OVERLAP-ONLY", RECT{ center + 26, 122, width - 42, 145 },
+                fullSelected ? text : accent, sectionFont);
+            DrawSettingsText(buffer, L"Blur only app windows covered by another app.",
+                RECT{ center + 26, 151, width - 42, 185 }, muted, smallFont, DT_WORDBREAK | DT_TOP);
+
+            DrawSettingsPanel(buffer, RECT{ 24, 216, width - 24, 311 }, surface, border);
+            DrawSettingsText(buffer, L"BLUR STRENGTH", RECT{ 42, 228, 220, 249 }, muted, sectionFont);
+            const int level = m_blurLevel->load(std::memory_order_relaxed);
+            const std::wstring levelText = std::to_wstring(level) + L" / 5";
+            DrawSettingsText(buffer, levelText.c_str(), RECT{ width - 104, 226, width - 42, 250 },
+                accent, bodyFont, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+
+            const int sliderLeft = 64;
+            const int sliderRight = width - 64;
+            const int sliderY = 276;
+            const int knobX = sliderLeft + (sliderRight - sliderLeft) * (level - 1) / 4;
+            HBRUSH trackBrush = CreateSolidBrush(RGB(47, 62, 78));
+            RECT trackRect{ sliderLeft, sliderY - 2, sliderRight, sliderY + 2 };
+            FillRect(buffer, &trackRect, trackBrush);
+            DeleteObject(trackBrush);
+            HBRUSH activeTrackBrush = CreateSolidBrush(accent);
+            RECT activeTrack{ sliderLeft, sliderY - 2, knobX, sliderY + 2 };
+            FillRect(buffer, &activeTrack, activeTrackBrush);
+            DeleteObject(activeTrackBrush);
+            for (int tick = 0; tick < 5; ++tick)
+            {
+                const int x = sliderLeft + (sliderRight - sliderLeft) * tick / 4;
+                HBRUSH tickBrush = CreateSolidBrush(tick + 1 <= level ? accent : muted);
+                RECT tickRect{ x - 2, sliderY - 7, x + 2, sliderY + 7 };
+                FillRect(buffer, &tickRect, tickBrush);
+                DeleteObject(tickBrush);
+            }
+            HBRUSH knobBrush = CreateSolidBrush(text);
+            HPEN knobPen = CreatePen(PS_SOLID, 2, accent);
+            oldBrush = SelectObject(buffer, knobBrush);
+            oldPen = SelectObject(buffer, knobPen);
+            Ellipse(buffer, knobX - 9, sliderY - 9, knobX + 9, sliderY + 9);
+            SelectObject(buffer, oldBrush);
+            SelectObject(buffer, oldPen);
+            DeleteObject(knobBrush);
+            DeleteObject(knobPen);
+
+            const int actionTop = 329;
+            const int actionBottom = 410;
+            const int gap = 10;
+            const int actionWidth = (width - 48 - gap * 2) / 3;
+            const int action1 = 24;
+            const int action2 = action1 + actionWidth + gap;
+            const int action3 = action2 + actionWidth + gap;
+            DrawSettingsPanel(buffer, RECT{ action1, actionTop, action1 + actionWidth, actionBottom },
+                surfaceAlt, border);
+            DrawSettingsPanel(buffer, RECT{ action2, actionTop, action2 + actionWidth, actionBottom },
+                surfaceAlt, border);
+            DrawSettingsPanel(buffer, RECT{ action3, actionTop, width - 24, actionBottom },
+                surfaceAlt, border);
+
+            const bool startupEnabled = IsStartupShortcutEnabled();
+            DrawSettingsText(buffer, L"START WITH WINDOWS",
+                RECT{ action1 + 14, actionTop + 14, action1 + actionWidth - 10, actionTop + 34 },
+                muted, sectionFont);
+            DrawSettingsText(buffer, startupEnabled ? L"Enabled" : L"Disabled",
+                RECT{ action1 + 14, actionTop + 42, action1 + actionWidth - 10, actionTop + 66 },
+                startupEnabled ? green : text, bodyFont);
+
+            DrawSettingsText(buffer, L"BLUR STATUS",
+                RECT{ action2 + 14, actionTop + 14, action2 + actionWidth - 10, actionTop + 34 },
+                muted, sectionFont);
+            DrawSettingsText(buffer, m_enabled ? L"Pause blur" : L"Resume blur",
+                RECT{ action2 + 14, actionTop + 42, action2 + actionWidth - 10, actionTop + 66 },
+                text, bodyFont);
+
+            DrawSettingsText(buffer, L"UPDATES",
+                RECT{ action3 + 14, actionTop + 14, width - 38, actionTop + 34 },
+                muted, sectionFont);
+            DrawSettingsText(buffer, m_updateAvailable ? L"Ready to install" : L"Check for updates",
+                RECT{ action3 + 14, actionTop + 42, width - 38, actionTop + 66 },
+                m_updateAvailable ? green : text, bodyFont);
+
+            DrawSettingsPanel(buffer, RECT{ 24, 428, width - 24, 522 }, surface, border);
+            DrawSettingsText(buffer, L"KEYBOARD SHORTCUTS", RECT{ 42, 440, 260, 460 }, muted, sectionFont);
+            DrawSettingsText(buffer, L"Ctrl + Alt + M   Switch blur mode",
+                RECT{ 42, 465, center - 10, 488 }, text, smallFont);
+            DrawSettingsText(buffer, L"Ctrl + Alt + B   Pause / resume",
+                RECT{ center + 10, 465, width - 42, 488 }, text, smallFont);
+            DrawSettingsText(buffer, L"Ctrl + Alt + Up / Down   Blur strength",
+                RECT{ 42, 490, center - 10, 512 }, text, smallFont);
+            DrawSettingsText(buffer, L"Ctrl + Alt + Q   Exit FocusGlass",
+                RECT{ center + 10, 490, width - 42, 512 }, text, smallFont);
+
+            if (titleFont) DeleteObject(titleFont);
+            if (sectionFont) DeleteObject(sectionFont);
+            if (bodyFont) DeleteObject(bodyFont);
+            if (smallFont) DeleteObject(smallFont);
+
+            BitBlt(target, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
+            SelectObject(buffer, oldBitmap);
+            DeleteObject(bitmap);
+            DeleteDC(buffer);
+            EndPaint(hwnd, &paint);
+        }
+
+        void InvalidateSettingsWindow() noexcept
+        {
+            if (m_settingsWindow && IsWindowVisible(m_settingsWindow))
+                InvalidateRect(m_settingsWindow, nullptr, TRUE);
+        }
+
+        void UpdateBlurLevelFromSlider(int x)
+        {
+            if (!m_settingsWindow)
+                return;
+            RECT client{};
+            GetClientRect(m_settingsWindow, &client);
+            const int sliderLeft = 64;
+            const int sliderRight = client.right - 64;
+            const int boundedX = std::clamp(x, sliderLeft, sliderRight);
+            const float fraction = static_cast<float>(boundedX - sliderLeft) /
+                static_cast<float>(std::max(1, sliderRight - sliderLeft));
+            const int next = kMinBlurLevel + static_cast<int>(
+                std::lround(fraction * static_cast<float>(kMaxBlurLevel - kMinBlurLevel)));
+            SetBlurLevel(next);
+        }
+
+        void HandleSettingsClick(int x, int y)
+        {
+            RECT client{};
+            GetClientRect(m_settingsWindow, &client);
+            const int width = client.right;
+            const int center = width / 2;
+
+            if (y >= 108 && y <= 198)
+            {
+                SetBlurMode(x < center ? BlurMode::FullDesktop : BlurMode::OverlapOnly);
+                return;
+            }
+
+            if (y >= 250 && y <= 300)
+            {
+                UpdateBlurLevelFromSlider(x);
+                return;
+            }
+
+            if (y < 329 || y > 410)
+                return;
+
+            const int gap = 10;
+            const int actionWidth = (width - 48 - gap * 2) / 3;
+            const int action1Right = 24 + actionWidth;
+            const int action2Right = action1Right + gap + actionWidth;
+            if (x < action1Right)
+                ToggleStartupSetting();
+            else if (x < action2Right)
+                Toggle();
+            else
+                StartUpdateCheck();
+
+            InvalidateSettingsWindow();
+        }
+
+        static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message,
+            WPARAM wParam, LPARAM lParam)
+        {
+            App* self = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (message == WM_NCCREATE)
+            {
+                auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+                self = static_cast<App*>(create->lpCreateParams);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            }
+            if (!self)
+                return DefWindowProcW(hwnd, message, wParam, lParam);
+
+            switch (message)
+            {
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_PAINT:
+                self->PaintSettingsWindow(hwnd);
+                return 0;
+            case WM_LBUTTONDOWN:
+            {
+                const int x = GET_X_LPARAM(lParam);
+                const int y = GET_Y_LPARAM(lParam);
+                if (y >= 250 && y <= 300)
+                {
+                    self->m_sliderDragging = true;
+                    SetCapture(hwnd);
+                    self->UpdateBlurLevelFromSlider(x);
+                }
+                return 0;
+            }
+            case WM_MOUSEMOVE:
+                if (self->m_sliderDragging && (wParam & MK_LBUTTON) != 0)
+                    self->UpdateBlurLevelFromSlider(GET_X_LPARAM(lParam));
+                return 0;
+            case WM_LBUTTONUP:
+                if (self->m_sliderDragging)
+                {
+                    self->m_sliderDragging = false;
+                    if (GetCapture() == hwnd)
+                        ReleaseCapture();
+                    self->UpdateBlurLevelFromSlider(GET_X_LPARAM(lParam));
+                }
+                else
+                {
+                    self->HandleSettingsClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                }
+                return 0;
+            case WM_CAPTURECHANGED:
+                self->m_sliderDragging = false;
+                return 0;
+            case WM_KEYDOWN:
+                if (wParam == VK_ESCAPE)
+                {
+                    ShowWindow(hwnd, SW_HIDE);
+                    self->m_settingsWindowOpen = false;
+                    self->m_layoutDirty = true;
+                    self->m_cachedForegroundWindow = nullptr;
+                    if (self->m_enabled)
+                        self->ShowOverlay();
+                    return 0;
+                }
+                if (wParam == VK_LEFT || wParam == VK_DOWN)
+                {
+                    self->SetBlurLevel(self->m_blurLevel->load(std::memory_order_relaxed) - 1);
+                    return 0;
+                }
+                if (wParam == VK_RIGHT || wParam == VK_UP)
+                {
+                    self->SetBlurLevel(self->m_blurLevel->load(std::memory_order_relaxed) + 1);
+                    return 0;
+                }
+                break;
+            case WM_CLOSE:
+                ShowWindow(hwnd, SW_HIDE);
+                self->m_settingsWindowOpen = false;
+                self->m_sliderDragging = false;
+                self->m_layoutDirty = true;
+                self->m_cachedForegroundWindow = nullptr;
+                if (self->m_enabled)
+                    self->ShowOverlay();
+                return 0;
+            case WM_DESTROY:
+                self->m_settingsWindow = nullptr;
+                self->m_settingsWindowOpen = false;
+                return 0;
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+
+        void ShowSettingsWindow()
+        {
+            if (!m_settingsWindow)
+            {
+                const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+                const DWORD exStyle = WS_EX_TOOLWINDOW;
+                RECT frame{ 0, 0, 640, 550 };
+                AdjustWindowRectEx(&frame, style, FALSE, exStyle);
+                m_settingsWindow = CreateWindowExW(exStyle, kSettingsClass, L"FocusGlass Settings",
+                    style, CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left,
+                    frame.bottom - frame.top, nullptr, nullptr, m_instance, this);
+                if (!m_settingsWindow)
+                {
+                    Log(L"Could not create the FocusGlass settings window.");
+                    return;
+                }
+
+                const BOOL darkMode = TRUE;
+                const DWORD darkModeAttribute = 20; // DWMWA_USE_IMMERSIVE_DARK_MODE.
+                DwmSetWindowAttribute(m_settingsWindow, darkModeAttribute,
+                    &darkMode, sizeof(darkMode));
+                const int roundedCorner = 2; // DWMWCP_ROUND.
+                const DWORD cornerAttribute = 33; // DWMWA_WINDOW_CORNER_PREFERENCE.
+                DwmSetWindowAttribute(m_settingsWindow, cornerAttribute,
+                    &roundedCorner, sizeof(roundedCorner));
+                if (m_ownedTrayIcon)
+                {
+                    SendMessageW(m_settingsWindow, WM_SETICON, ICON_SMALL,
+                        reinterpret_cast<LPARAM>(m_ownedTrayIcon));
+                    SendMessageW(m_settingsWindow, WM_SETICON, ICON_BIG,
+                        reinterpret_cast<LPARAM>(m_ownedTrayIcon));
+                }
+            }
+
+            // Keep the full-screen compositor off the settings window. It is a
+            // configuration surface, not part of the desktop blur effect.
+            m_settingsWindowOpen = true;
+            ReleaseGraphicsResources();
+            RECT workArea{};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+            RECT windowRect{};
+            GetWindowRect(m_settingsWindow, &windowRect);
+            const int windowWidth = windowRect.right - windowRect.left;
+            const int windowHeight = windowRect.bottom - windowRect.top;
+            const int x = workArea.left + ((workArea.right - workArea.left) - windowWidth) / 2;
+            const int y = workArea.top + ((workArea.bottom - workArea.top) - windowHeight) / 2;
+            SetWindowPos(m_settingsWindow, HWND_TOP, x, y, 0, 0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            ShowWindow(m_settingsWindow, SW_SHOWNORMAL);
+            SetForegroundWindow(m_settingsWindow);
+            InvalidateRect(m_settingsWindow, nullptr, TRUE);
+        }
+
         void Shutdown() noexcept
         {
             if (m_shutdown) return;
@@ -2343,6 +2874,9 @@ catch {
             UnregisterHotKey(m_host, kHotkeyDecreaseBlur);
             UnregisterHotKey(m_host, kHotkeyToggleBlurMode);
             if (m_tray.hWnd) Shell_NotifyIconW(NIM_DELETE, &m_tray);
+            if (m_settingsWindow) DestroyWindow(m_settingsWindow);
+            if (m_ownedTrayIcon) DestroyIcon(m_ownedTrayIcon);
+            m_ownedTrayIcon = nullptr;
             if (m_overlay) DestroyWindow(m_overlay);
             if (m_host) DestroyWindow(m_host);
             g_overlayWindow = nullptr;
@@ -2358,6 +2892,10 @@ catch {
         HWINEVENTHOOK m_locationHook{};
         HWINEVENTHOOK m_windowStateHook{};
         NOTIFYICONDATAW m_tray{};
+        HICON m_ownedTrayIcon{};
+        HWND m_settingsWindow{};
+        bool m_settingsWindowOpen{ false };
+        bool m_sliderDragging{ false };
         std::unique_ptr<focusglass::GpuCompositor> m_compositor;
         WindowLayout m_cachedLayout{};
         HWND m_cachedForegroundWindow{};

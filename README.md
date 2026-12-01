@@ -139,7 +139,7 @@ A failed build does not publish a release. Pull-request builds do not publish re
 
 - **Primary display only.** Multi-monitor capture and per-monitor compositing are not implemented.
 - **Quick Settings edge coverage remains hardware/build-specific.** The latest code recognizes both legacy and modern Windows shell hosts, but visual verification is still required on each supported Windows configuration.
-- **No graphical settings window.** Blur strength, startup, update checks, pause/resume, and exit are controlled through global shortcuts and the tray menu.
+- **Settings window:** Right-click the FocusGlass tray icon and select Settings to change blur mode, blur strength, startup behavior, pause/resume and update checks. The native settings window is created only when opened and is hidden on close; it uses Win32/GDI and adds no persistent UI framework process.
 - **Blur strength is not persisted.** It returns to Level 1 on restart.
 - **Adaptive capture fallback:** If one or more WinEvent hooks cannot be installed, FocusGlass uses a low-frequency idle layout poll. This fallback is less immediate than event-driven detection but avoids requiring a manual restart.
 - **Some protected surfaces may not capture normally**, including secure desktop/UAC prompts, lock screen, protected video, and certain exclusive-fullscreen or elevated applications.
