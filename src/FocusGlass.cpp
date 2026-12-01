@@ -983,7 +983,7 @@ namespace
         if (!process)
             return false;
 
-        std::wstring imagePath(32768, L'\\0');
+        std::wstring imagePath(32768, L'\0');
         DWORD pathLength = static_cast<DWORD>(imagePath.size());
         const BOOL queried = QueryFullProcessImageNameW(
             process, 0, imagePath.data(), &pathLength);
@@ -2045,7 +2045,11 @@ catch {
             const wchar_t* modeName = mode == BlurMode::OverlapOnly
                 ? L"Overlap-only app blur"
                 : L"Full desktop blur";
-mode settings invalidation                RenderLatest();
+            UpdateTrayTip((std::wstring(L"FocusGlass - ") + modeName).c_str());
+            ShowBlurNotification(modeName);
+            InvalidateSettingsWindow();
+            if (m_enabled)
+                RenderLatest();
         }
 
         void SetBlurLevel(int requestedLevel)
