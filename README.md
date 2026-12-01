@@ -9,16 +9,16 @@ The project currently targets the **primary display**. Normal application window
 ## Current build
 
 - **Application line:** 1.0.0
-- **Latest published CI package build:** 1.0.0.39
+- **Latest published CI package build:** 1.0.0.43
 - **Architecture:** Windows x64
-- **Latest release:** [FocusGlass 1.0.0.39](https://github.com/sayon-coder/macos-focus-blur/releases/tag/build-38dc7246dff9dcf6d059c8afb5784c5a1a6de630)
-- **Latest successful Windows build:** [GitHub Actions run #39](https://github.com/sayon-coder/macos-focus-blur/actions/runs/46691121310)
+- **Latest release:** [Latest FocusGlass release](https://github.com/sayon-coder/macos-focus-blur/releases/latest)
+- **Latest successful Windows build:** [Windows x64 build workflow](https://github.com/sayon-coder/macos-focus-blur/actions/workflows/windows-build.yml)
 
 CI package versions use the format `1.0.0.<GitHub Actions run number>`. A successful build on `main` publishes a GitHub Release; pull-request builds are validation-only.
 
 ## Features
 
-- **GPU blur pipeline:** Windows Graphics Capture keeps frames on the GPU. Direct3D 11 runs a downsample prefilter followed by separable horizontal and vertical Gaussian blur passes.
+- **GPU blur pipeline:** Windows Graphics Capture keeps frames on the GPU. Direct3D 11 runs a downsample prefilter followed by separable horizontal and vertical Gaussian blur passes. The Gaussian kernel is calculated only when blur strength or output dimensions change; symmetric bilinear pairing reduces each blur pass from 25 texture samples to 13. Swap-chain render-target views are created lazily and reused instead of recreated every frame.
 - **DirectComposition overlay:** The full-screen composition overlay presents the blurred backdrop and foreground cutout without CPU pixel readback.
 - **Foreground preservation:** The active application remains sharp with a rounded-corner cutout and a medium soft drop shadow.
 - **Window-aware layout:** Overlapping background windows are blurred. Independent side-by-side windows remain sharp for normal application foregrounds.

@@ -119,3 +119,11 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Recheck current window geometry at grace-period expiry before releasing resources.
 - Add a low-frequency idle layout poll only when one or more required WinEvent hooks cannot be installed.
 - Stop idle timers while paused, on resume, and during shutdown.
+
+ 
+## v1.0.0.43 — GPU blur kernel and swap-chain reuse
+
+- Precompute Gaussian kernel weights on the CPU only when blur strength or blur texture dimensions change.
+- Replace the 25 independent texture samples per blur pass with 13 bilinear-paired sample positions, preserving the symmetric 25-tap Gaussian kernel mathematically.
+- Use separate cached horizontal and vertical blur constant buffers, eliminating per-frame blur-kernel updates.
+- Lazily cache one render-target view per swap-chain back buffer rather than creating a COM render-target view on every frame.

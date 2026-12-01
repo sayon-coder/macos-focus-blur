@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -68,27 +69,18 @@ namespace focusglass
 
             EnsureFrameResources(capturedFrame);
             m_context->CopyResource(m_sourceCopy.get(), capturedFrame);
+            UpdateBlurKernelConstants(blurLevel);
 
-            BlurConstants blur{};
-            const int level = std::clamp(blurLevel, 1, 5);
-            blur.sigma = 1.2f + static_cast<float>(level - 1) * 0.64f;
-
-            blur.texelStep[0] = 1.0f / static_cast<float>(m_blurWidth);
-            blur.texelStep[1] = 0.0f;
-            m_context->UpdateSubresource(m_blurConstants.get(), 0, nullptr, &blur, 0, 0);
             DrawPass(m_downsamplePixelShader.get(), m_sourceSrv.get(), m_downsampleTarget.rtv.get(),
                 m_blurWidth, m_blurHeight, nullptr, true);
 
             // Horizontal pass: downsampled source -> horizontal intermediate.
             DrawPass(m_blurPixelShader.get(), m_downsampleTarget.srv.get(), m_horizontalTarget.rtv.get(),
-                m_blurWidth, m_blurHeight, m_blurConstants.get(), false);
+                m_blurWidth, m_blurHeight, m_horizontalBlurConstants.get(), false);
 
             // Vertical pass: horizontal intermediate -> final blurred texture.
-            blur.texelStep[0] = 0.0f;
-            blur.texelStep[1] = 1.0f / static_cast<float>(m_blurHeight);
-            m_context->UpdateSubresource(m_blurConstants.get(), 0, nullptr, &blur, 0, 0);
             DrawPass(m_blurPixelShader.get(), m_horizontalTarget.srv.get(), m_blurTarget.rtv.get(),
-                m_blurWidth, m_blurHeight, m_blurConstants.get(), false);
+                m_blurWidth, m_blurHeight, m_verticalBlurConstants.get(), false);
 
             CompositeConstants composite{};
             composite.outputParams[0] = static_cast<float>(m_outputWidth);
@@ -130,16 +122,22 @@ namespace focusglass
 
             m_context->UpdateSubresource(m_compositeConstants.get(), 0, nullptr, &composite, 0, 0);
 
-            // Follow the previously validated composition path: acquire the current
-            // flip-model buffer and create its RTV for this frame. Avoid bulk RTV
-            // creation during startup, which returned E_INVALIDARG on the target PC.
+            // Create each flip-model back-buffer RTV lazily on first use. This
+            // avoids per-frame COM object creation while retaining the startup
+            // path that avoids bulk RTV allocation on machines with strict drivers.
             const UINT currentBackBufferIndex = m_swapChain3->GetCurrentBackBufferIndex();
-            winrt::com_ptr<ID3D11Texture2D> currentBackBuffer;
-            winrt::com_ptr<ID3D11RenderTargetView> currentBackBufferRtv;
-            FOCUSGLASS_CHECK_HRESULT(m_swapChain->GetBuffer(
-                currentBackBufferIndex, __uuidof(ID3D11Texture2D), currentBackBuffer.put_void()));
-            FOCUSGLASS_CHECK_HRESULT(m_device->CreateRenderTargetView(
-                currentBackBuffer.get(), nullptr, currentBackBufferRtv.put()));
+            if (currentBackBufferIndex >= static_cast<UINT>(m_swapChainRtvs.size()))
+                throw std::runtime_error("The composition swap chain returned an invalid back-buffer index.");
+
+            auto& currentBackBufferRtv = m_swapChainRtvs[currentBackBufferIndex];
+            if (!currentBackBufferRtv)
+            {
+                winrt::com_ptr<ID3D11Texture2D> currentBackBuffer;
+                FOCUSGLASS_CHECK_HRESULT(m_swapChain->GetBuffer(
+                    currentBackBufferIndex, __uuidof(ID3D11Texture2D), currentBackBuffer.put_void()));
+                FOCUSGLASS_CHECK_HRESULT(m_device->CreateRenderTargetView(
+                    currentBackBuffer.get(), nullptr, currentBackBufferRtv.put()));
+            }
             ID3D11RenderTargetView* target = currentBackBufferRtv.get();
             m_context->OMSetRenderTargets(1, &target, nullptr);
             D3D11_VIEWPORT viewport{};
@@ -185,9 +183,13 @@ namespace focusglass
         struct BlurConstants
         {
             float texelStep[2]{};
-            float sigma{};
+            float totalWeight{};
             float padding{};
+            float weights[13]{};
+            float weightPadding[3]{};
         };
+        static_assert(sizeof(BlurConstants) == 80,
+            "BlurConstants must match the 80-byte HLSL constant-buffer layout.");
 
         struct CompositeConstants
         {
@@ -268,24 +270,66 @@ float4 PSDownsample(VertexOutput input) : SV_TARGET
 cbuffer BlurParams : register(b0)
 {
     float2 texelStep;
-    float sigma;
+    float totalWeight;
     float blurPadding;
+    float weight0;
+    float weight1;
+    float weight2;
+    float weight3;
+    float weight4;
+    float weight5;
+    float weight6;
+    float weight7;
+    float weight8;
+    float weight9;
+    float weight10;
+    float weight11;
+    float weight12;
+    float3 weightPadding;
 };
 
 float4 PSBlur(VertexOutput input) : SV_TARGET
 {
-    float4 accumulated = 0.0;
-    float totalWeight = 0.0;
-    float safeSigma = max(sigma, 0.5);
+    // Symmetric bilinear pairing combines adjacent Gaussian taps into one
+    // sample on each side. The kernel is precomputed on the CPU when its
+    // strength or texture dimensions change, avoiding per-pixel exp() work.
+    float4 accumulated = SourceTexture.SampleLevel(LinearSampler, input.uv, 0) * weight0;
 
-    [unroll]
-    for (int tap = -12; tap <= 12; ++tap)
-    {
-        float sampleWeight = exp(-0.5 * (tap * tap) / (safeSigma * safeSigma));
-        float2 sampleUv = input.uv + texelStep * tap;
-        accumulated += SourceTexture.SampleLevel(LinearSampler, sampleUv, 0) * sampleWeight;
-        totalWeight += sampleWeight;
-    }
+    float pairWeight = weight1 + weight2;
+    float pairOffset = (weight1 + 2.0 * weight2) / max(pairWeight, 0.0001);
+    float2 pairDelta = texelStep * pairOffset;
+    accumulated += (SourceTexture.SampleLevel(LinearSampler, input.uv + pairDelta, 0) +
+        SourceTexture.SampleLevel(LinearSampler, input.uv - pairDelta, 0)) * pairWeight;
+
+    pairWeight = weight3 + weight4;
+    pairOffset = (3.0 * weight3 + 4.0 * weight4) / max(pairWeight, 0.0001);
+    pairDelta = texelStep * pairOffset;
+    accumulated += (SourceTexture.SampleLevel(LinearSampler, input.uv + pairDelta, 0) +
+        SourceTexture.SampleLevel(LinearSampler, input.uv - pairDelta, 0)) * pairWeight;
+
+    pairWeight = weight5 + weight6;
+    pairOffset = (5.0 * weight5 + 6.0 * weight6) / max(pairWeight, 0.0001);
+    pairDelta = texelStep * pairOffset;
+    accumulated += (SourceTexture.SampleLevel(LinearSampler, input.uv + pairDelta, 0) +
+        SourceTexture.SampleLevel(LinearSampler, input.uv - pairDelta, 0)) * pairWeight;
+
+    pairWeight = weight7 + weight8;
+    pairOffset = (7.0 * weight7 + 8.0 * weight8) / max(pairWeight, 0.0001);
+    pairDelta = texelStep * pairOffset;
+    accumulated += (SourceTexture.SampleLevel(LinearSampler, input.uv + pairDelta, 0) +
+        SourceTexture.SampleLevel(LinearSampler, input.uv - pairDelta, 0)) * pairWeight;
+
+    pairWeight = weight9 + weight10;
+    pairOffset = (9.0 * weight9 + 10.0 * weight10) / max(pairWeight, 0.0001);
+    pairDelta = texelStep * pairOffset;
+    accumulated += (SourceTexture.SampleLevel(LinearSampler, input.uv + pairDelta, 0) +
+        SourceTexture.SampleLevel(LinearSampler, input.uv - pairDelta, 0)) * pairWeight;
+
+    pairWeight = weight11 + weight12;
+    pairOffset = (11.0 * weight11 + 12.0 * weight12) / max(pairWeight, 0.0001);
+    pairDelta = texelStep * pairOffset;
+    accumulated += (SourceTexture.SampleLevel(LinearSampler, input.uv + pairDelta, 0) +
+        SourceTexture.SampleLevel(LinearSampler, input.uv - pairDelta, 0)) * pairWeight;
 
     return accumulated / max(totalWeight, 0.0001);
 }
@@ -437,7 +481,8 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
             desc.ByteWidth = sizeof(BlurConstants);
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            FOCUSGLASS_CHECK_HRESULT(m_device->CreateBuffer(&desc, nullptr, m_blurConstants.put()));
+            FOCUSGLASS_CHECK_HRESULT(m_device->CreateBuffer(&desc, nullptr, m_horizontalBlurConstants.put()));
+            FOCUSGLASS_CHECK_HRESULT(m_device->CreateBuffer(&desc, nullptr, m_verticalBlurConstants.put()));
 
             desc.ByteWidth = sizeof(CompositeConstants);
             FOCUSGLASS_CHECK_HRESULT(m_device->CreateBuffer(&desc, nullptr, m_compositeConstants.put()));
@@ -574,6 +619,43 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
             }
         }
 
+        void UpdateBlurKernelConstants(int blurLevel)
+        {
+            const int level = std::clamp(blurLevel, 1, 5);
+            if (m_cachedBlurLevel == level &&
+                m_cachedBlurWidth == m_blurWidth &&
+                m_cachedBlurHeight == m_blurHeight)
+                return;
+
+            const float sigma = 1.2f + static_cast<float>(level - 1) * 0.64f;
+            BlurConstants horizontal{};
+            BlurConstants vertical{};
+            horizontal.texelStep[0] = 1.0f / static_cast<float>(m_blurWidth);
+            vertical.texelStep[1] = 1.0f / static_cast<float>(m_blurHeight);
+
+            float totalWeight = 0.0f;
+            for (UINT tap = 0; tap <= 12; ++tap)
+            {
+                const float position = static_cast<float>(tap);
+                const float weight = std::exp(
+                    -0.5f * position * position / (sigma * sigma));
+                horizontal.weights[tap] = weight;
+                vertical.weights[tap] = weight;
+                totalWeight += tap == 0 ? weight : 2.0f * weight;
+            }
+
+            horizontal.totalWeight = totalWeight;
+            vertical.totalWeight = totalWeight;
+            m_context->UpdateSubresource(m_horizontalBlurConstants.get(), 0, nullptr,
+                &horizontal, 0, 0);
+            m_context->UpdateSubresource(m_verticalBlurConstants.get(), 0, nullptr,
+                &vertical, 0, 0);
+
+            m_cachedBlurLevel = level;
+            m_cachedBlurWidth = m_blurWidth;
+            m_cachedBlurHeight = m_blurHeight;
+        }
+
         void DrawPass(ID3D11PixelShader* pixelShader, ID3D11ShaderResourceView* source,
             ID3D11RenderTargetView* target, UINT width, UINT height,
             ID3D11Buffer* constants, bool useDownsampleShader)
@@ -619,11 +701,13 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
         winrt::com_ptr<ID3D11PixelShader> m_blurPixelShader;
         winrt::com_ptr<ID3D11PixelShader> m_compositePixelShader;
         winrt::com_ptr<ID3D11SamplerState> m_sampler;
-        winrt::com_ptr<ID3D11Buffer> m_blurConstants;
+        winrt::com_ptr<ID3D11Buffer> m_horizontalBlurConstants;
+        winrt::com_ptr<ID3D11Buffer> m_verticalBlurConstants;
         winrt::com_ptr<ID3D11Buffer> m_compositeConstants;
 
         winrt::com_ptr<IDXGISwapChain1> m_swapChain;
         winrt::com_ptr<IDXGISwapChain3> m_swapChain3;
+        std::array<winrt::com_ptr<ID3D11RenderTargetView>, 2> m_swapChainRtvs;
         winrt::com_ptr<ID3D11RenderTargetView> m_swapChainTarget;
         winrt::com_ptr<IDCompositionDevice> m_compositionDevice;
         winrt::com_ptr<IDCompositionTarget> m_compositionTarget;
@@ -639,6 +723,9 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
         RenderTarget m_downsampleTarget;
         RenderTarget m_horizontalTarget;
         RenderTarget m_blurTarget;
+        int m_cachedBlurLevel{};
+        UINT m_cachedBlurWidth{};
+        UINT m_cachedBlurHeight{};
     };
 #undef FOCUSGLASS_CHECK_HRESULT
 }
