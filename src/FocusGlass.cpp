@@ -87,6 +87,9 @@ namespace
     constexpr UINT kMenuModeFullDesktop = 1008;
     constexpr UINT kMenuModeOverlapOnly = 1009;
     constexpr UINT kMenuSettings = 1010;
+    constexpr UINT kMenuProfileResponsive = 1011;
+    constexpr UINT kMenuProfileBalanced = 1012;
+    constexpr UINT kMenuProfileBatterySaver = 1013;
     constexpr UINT kWdaExcludeFromCapture = 0x00000011;
     constexpr int kTopSafeAreaPx = 30;       // Keeps the user's macOS-style top bar clear.
     constexpr int kMinBlurLevel = 1;
@@ -99,6 +102,46 @@ namespace
         FullDesktop = 0,
         OverlapOnly = 1
     };
+
+    enum class PerformanceProfile : DWORD
+    {
+        Responsive = 0,
+        Balanced = 1,
+        BatterySaver = 2
+    };
+
+    constexpr UINT GetFrameIntervalMs(PerformanceProfile profile) noexcept
+    {
+        switch (profile)
+        {
+        case PerformanceProfile::Responsive: return 0;
+        case PerformanceProfile::Balanced: return 33;
+        case PerformanceProfile::BatterySaver: return 50;
+        default: return 33;
+        }
+    }
+
+    const wchar_t* GetPerformanceProfileName(PerformanceProfile profile) noexcept
+    {
+        switch (profile)
+        {
+        case PerformanceProfile::Responsive: return L"Responsive";
+        case PerformanceProfile::Balanced: return L"Balanced";
+        case PerformanceProfile::BatterySaver: return L"Battery saver";
+        default: return L"Balanced";
+        }
+    }
+
+    const wchar_t* GetPerformanceProfileDescription(PerformanceProfile profile) noexcept
+    {
+        switch (profile)
+        {
+        case PerformanceProfile::Responsive: return L"Display refresh rate";
+        case PerformanceProfile::Balanced: return L"Up to 30 FPS";
+        case PerformanceProfile::BatterySaver: return L"Up to 20 FPS";
+        default: return L"Up to 30 FPS";
+        }
+    }
 
     BlurMode LoadBlurMode() noexcept
     {
@@ -127,6 +170,33 @@ namespace
         const DWORD storedMode = static_cast<DWORD>(mode);
         const LONG result = RegSetValueExW(key, L"BlurMode", 0, REG_DWORD,
             reinterpret_cast<const BYTE*>(&storedMode), sizeof(storedMode));
+        RegCloseKey(key);
+        return result == ERROR_SUCCESS;
+    }
+
+    PerformanceProfile LoadPerformanceProfile() noexcept
+    {
+        DWORD storedProfile = static_cast<DWORD>(PerformanceProfile::Balanced);
+        DWORD size = sizeof(storedProfile);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\FocusGlass", L"PerformanceProfile",
+            RRF_RT_REG_DWORD, nullptr, &storedProfile, &size) == ERROR_SUCCESS &&
+            storedProfile <= static_cast<DWORD>(PerformanceProfile::BatterySaver))
+        {
+            return static_cast<PerformanceProfile>(storedProfile);
+        }
+        return PerformanceProfile::Balanced;
+    }
+
+    bool SavePerformanceProfile(PerformanceProfile profile) noexcept
+    {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\FocusGlass", 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+            return false;
+
+        const DWORD storedProfile = static_cast<DWORD>(profile);
+        const LONG result = RegSetValueExW(key, L"PerformanceProfile", 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&storedProfile), sizeof(storedProfile));
         RegCloseKey(key);
         return result == ERROR_SUCCESS;
     }
@@ -1014,6 +1084,40 @@ namespace
             _wcsicmp(executable.c_str(), L"SearchHost.exe") == 0;
     }
 
+    struct ProtectedSurfaceContext
+    {
+        std::vector<RECT>* regions{};
+    };
+
+    BOOL CALLBACK EnumProtectedTransientSurfaces(HWND hwnd, LPARAM parameter)
+    {
+        auto* context = reinterpret_cast<ProtectedSurfaceContext*>(parameter);
+        if (!context || !context->regions || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+            hwnd == GetDesktopWindow() || hwnd == GetShellWindow() ||
+            hwnd == g_hostWindow || hwnd == g_overlayWindow)
+            return TRUE;
+
+        wchar_t className[128]{};
+        GetClassNameW(hwnd, className, ARRAYSIZE(className));
+        if (wcscmp(className, L"Shell_TrayWnd") == 0 ||
+            wcscmp(className, L"Shell_SecondaryTrayWnd") == 0)
+            return TRUE; // Taskbars are added by their dedicated mask pass.
+
+        const LONG_PTR extendedStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const bool utilitySurface =
+            (extendedStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 ||
+            GetWindow(hwnd, GW_OWNER) != nullptr;
+        const bool customDockSurface =
+            wcscmp(className, L"WindhawkMacIslandDockPanel") == 0;
+        if (!utilitySurface && !customDockSurface && !IsTransientForegroundSurface(hwnd))
+            return TRUE;
+
+        RECT rect{};
+        if (GetVisibleFrameBounds(hwnd, rect) &&
+            rect.right > rect.left && rect.bottom > rect.top)
+            context->regions->push_back(rect);
+        return TRUE;
+    }
 
 
     bool IsAboveOverlay(HWND overlay, HWND hwnd)
@@ -1241,18 +1345,29 @@ namespace
         if (!anyOverlap || layout.blurRegions.empty())
             return layout;
 
-        // Keep owned dialogs and popups sharp regardless of their owner's state.
-        for (const auto& window : windows)
+        // Keep owned dialogs, utility windows and Windows shell flyouts sharp.
+        // A single EnumWindows pass avoids rescanning the desktop once per app window.
+        ProtectedSurfaceContext protectedContext{ &layout.clearRegions };
+        EnumWindows(EnumProtectedTransientSurfaces, reinterpret_cast<LPARAM>(&protectedContext));
+        if (layout.clearRegions.size() > kMaxOverlapRegions)
         {
-            OwnedPopupContext popupContext{ window.hwnd, &layout.clearRegions };
-            EnumWindows(EnumOwnedPopups, reinterpret_cast<LPARAM>(&popupContext));
-            if (layout.clearRegions.size() > kMaxOverlapRegions)
-            {
-                Log(L"OVERLAP_LAYOUT skipped: owned-popup mask exceeded the safe region limit.");
-                layout.blurRegions.clear();
-                layout.clearRegions.clear();
-                return layout;
-            }
+            Log(L"OVERLAP_LAYOUT skipped: protected-surface mask exceeded the safe region limit.");
+            layout.blurRegions.clear();
+            layout.clearRegions.clear();
+            return layout;
+        }
+
+        // Preserve owned dialogs, utility windows, Start/Search and Quick Settings
+        // surfaces above any blurred app. The overlay is topmost, so these regions
+        // must be transparent in its mask or shell UI would be blurred underneath.
+        ProtectedSurfaceContext protectedContext{ &layout.clearRegions };
+        EnumWindows(EnumProtectedTransientSurfaces, reinterpret_cast<LPARAM>(&protectedContext));
+        if (layout.clearRegions.size() > kMaxOverlapRegions)
+        {
+            Log(L"OVERLAP_LAYOUT skipped: protected-surface mask exceeded the safe region limit.");
+            layout.blurRegions.clear();
+            layout.clearRegions.clear();
+            return layout;
         }
 
         // Preserve the Windows taskbar and secondary taskbars.
@@ -1374,6 +1489,7 @@ namespace
             m_instance = instance;
             m_monitor = GetPrimaryMonitor();
             m_blurMode = LoadBlurMode();
+            m_performanceProfile = LoadPerformanceProfile();
             RegisterHostWindow();
             RegisterOverlayWindow();
             RegisterSettingsWindowClass();
@@ -1483,6 +1599,12 @@ namespace
                 else if (LOWORD(wParam) == kMenuCheckUpdates) self->StartUpdateCheck();
                 else if (LOWORD(wParam) == kMenuInstallUpdate) self->InstallUpdateAndRestart();
                 else if (LOWORD(wParam) == kMenuSettings) self->ShowSettingsWindow();
+                else if (LOWORD(wParam) == kMenuProfileResponsive)
+                    self->SetPerformanceProfile(PerformanceProfile::Responsive);
+                else if (LOWORD(wParam) == kMenuProfileBalanced)
+                    self->SetPerformanceProfile(PerformanceProfile::Balanced);
+                else if (LOWORD(wParam) == kMenuProfileBatterySaver)
+                    self->SetPerformanceProfile(PerformanceProfile::BatterySaver);
                 return 0;
             case kTrayMessage:
                 if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) self->ShowTrayMenu();
@@ -1782,6 +1904,23 @@ namespace
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             }
 
+            HMENU performanceMenu = CreatePopupMenu();
+            if (performanceMenu)
+            {
+                AppendMenuW(performanceMenu,
+                    MF_STRING | (m_performanceProfile == PerformanceProfile::Responsive ? MF_CHECKED : 0),
+                    kMenuProfileResponsive, L"Responsive (display refresh)");
+                AppendMenuW(performanceMenu,
+                    MF_STRING | (m_performanceProfile == PerformanceProfile::Balanced ? MF_CHECKED : 0),
+                    kMenuProfileBalanced, L"Balanced (30 FPS max)");
+                AppendMenuW(performanceMenu,
+                    MF_STRING | (m_performanceProfile == PerformanceProfile::BatterySaver ? MF_CHECKED : 0),
+                    kMenuProfileBatterySaver, L"Battery saver (20 FPS max)");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(performanceMenu),
+                    L"Performance profile");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
+
             AppendMenuW(menu, MF_STRING, kMenuSettings, L"Settings...");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -2039,6 +2178,7 @@ catch {
 
             m_blurMode = mode;
             m_layoutDirty = true;
+            m_lastRenderTick = 0;
             if (!SaveBlurMode(mode))
                 Log(L"Could not persist the selected blur mode.");
 
@@ -2047,6 +2187,29 @@ catch {
                 : L"Full desktop blur";
             UpdateTrayTip((std::wstring(L"FocusGlass - ") + modeName).c_str());
             ShowBlurNotification(modeName);
+            InvalidateSettingsWindow();
+            if (m_enabled)
+                RenderLatest();
+        }
+
+        void SetPerformanceProfile(PerformanceProfile profile)
+        {
+            if (m_performanceProfile == profile)
+                return;
+
+            m_performanceProfile = profile;
+            m_lastRenderTick = 0;
+            if (!SavePerformanceProfile(profile))
+                Log(L"Could not persist the selected performance profile.");
+
+            const std::wstring status =
+                std::wstring(L"FocusGlass - ") + GetPerformanceProfileName(profile) + L" profile";
+            UpdateTrayTip(status.c_str());
+
+            const std::wstring notification =
+                std::wstring(GetPerformanceProfileName(profile)) + L": " +
+                GetPerformanceProfileDescription(profile);
+            ShowBlurNotification(notification.c_str());
             InvalidateSettingsWindow();
             if (m_enabled)
                 RenderLatest();
@@ -2105,6 +2268,7 @@ catch {
             m_compositor.reset();
             if (m_capture) m_capture->Stop();
             m_capture.reset();
+            m_lastRenderTick = 0;
         }
 
         void StopGraphicsResources() noexcept
@@ -2366,11 +2530,18 @@ catch {
             if (!m_capture->GetLatestFrame(frame) || !frame || frame->texture.get() == nullptr)
                 return;
 
+            const ULONGLONG now = GetTickCount64();
+            const UINT frameInterval = GetFrameIntervalMs(m_performanceProfile);
+            if (frameInterval != 0 && m_lastRenderTick != 0 &&
+                now - m_lastRenderTick < frameInterval)
+                return;
+
             try
             {
                 // The retained WGC frame keeps the source texture valid until CopyResource completes.
                 m_compositor->Render(frame->texture.get(), m_monitor.bounds, layout.clearRegions,
                     m_blurLevel->load(std::memory_order_relaxed), layout.blurRegions);
+                m_lastRenderTick = GetTickCount64();
                 ShowWindow(m_overlay, SW_SHOWNOACTIVATE);
             }
             catch (const winrt::hresult_error& error)
@@ -2526,8 +2697,14 @@ catch {
 
             const wchar_t* stateText = m_enabled ? L"ENABLED" : L"PAUSED";
             HBRUSH stateBrush = CreateSolidBrush(m_enabled ? green : muted);
+            HPEN statePen = CreatePen(PS_SOLID, 1, m_enabled ? green : muted);
+            HGDIOBJ oldStateBrush = SelectObject(buffer, stateBrush);
+            HGDIOBJ oldStatePen = SelectObject(buffer, statePen);
             RECT dotRect{ width - 132, 34, width - 122, 44 };
             Ellipse(buffer, dotRect.left, dotRect.top, dotRect.right, dotRect.bottom);
+            SelectObject(buffer, oldStateBrush);
+            SelectObject(buffer, oldStatePen);
+            DeleteObject(statePen);
             DeleteObject(stateBrush);
             DrawSettingsText(buffer, stateText, RECT{ width - 112, 27, width - 24, 52 },
                 m_enabled ? green : muted, sectionFont, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
@@ -2590,8 +2767,35 @@ catch {
             DeleteObject(knobBrush);
             DeleteObject(knobPen);
 
-            const int actionTop = 329;
-            const int actionBottom = 410;
+            DrawSettingsPanel(buffer, RECT{ 24, 322, width - 24, 414 }, surface, border);
+            DrawSettingsText(buffer, L"PERFORMANCE PROFILE",
+                RECT{ 42, 329, 300, 350 }, muted, sectionFont);
+
+            const int profileGap = 8;
+            const int profileWidth = (width - 48 - profileGap * 2) / 3;
+            const std::array<PerformanceProfile, 3> profiles{
+                PerformanceProfile::Responsive,
+                PerformanceProfile::Balanced,
+                PerformanceProfile::BatterySaver
+            };
+            for (size_t index = 0; index < profiles.size(); ++index)
+            {
+                const int left = 24 + static_cast<int>(index) * (profileWidth + profileGap);
+                const bool selected = m_performanceProfile == profiles[index];
+                DrawSettingsPanel(buffer,
+                    RECT{ left, 354, left + profileWidth, 403 },
+                    selected ? accentFill : surfaceAlt,
+                    selected ? accent : border);
+                DrawSettingsText(buffer, GetPerformanceProfileName(profiles[index]),
+                    RECT{ left + 10, 358, left + profileWidth - 8, 378 },
+                    selected ? accent : text, sectionFont);
+                DrawSettingsText(buffer, GetPerformanceProfileDescription(profiles[index]),
+                    RECT{ left + 10, 380, left + profileWidth - 8, 397 },
+                    muted, smallFont);
+            }
+
+            const int actionTop = 423;
+            const int actionBottom = 504;
             const int gap = 10;
             const int actionWidth = (width - 48 - gap * 2) / 3;
             const int action1 = 24;
@@ -2626,16 +2830,16 @@ catch {
                 RECT{ action3 + 14, actionTop + 42, width - 38, actionTop + 66 },
                 m_updateAvailable ? green : text, bodyFont);
 
-            DrawSettingsPanel(buffer, RECT{ 24, 428, width - 24, 522 }, surface, border);
-            DrawSettingsText(buffer, L"KEYBOARD SHORTCUTS", RECT{ 42, 440, 260, 460 }, muted, sectionFont);
+            DrawSettingsPanel(buffer, RECT{ 24, 520, width - 24, 625 }, surface, border);
+            DrawSettingsText(buffer, L"KEYBOARD SHORTCUTS", RECT{ 42, 532, 260, 552 }, muted, sectionFont);
             DrawSettingsText(buffer, L"Ctrl + Alt + M   Switch blur mode",
-                RECT{ 42, 465, center - 10, 488 }, text, smallFont);
+                RECT{ 42, 558, center - 10, 580 }, text, smallFont);
             DrawSettingsText(buffer, L"Ctrl + Alt + B   Pause / resume",
-                RECT{ center + 10, 465, width - 42, 488 }, text, smallFont);
+                RECT{ center + 10, 558, width - 42, 580 }, text, smallFont);
             DrawSettingsText(buffer, L"Ctrl + Alt + Up / Down   Blur strength",
-                RECT{ 42, 490, center - 10, 512 }, text, smallFont);
+                RECT{ 42, 588, center - 10, 610 }, text, smallFont);
             DrawSettingsText(buffer, L"Ctrl + Alt + Q   Exit FocusGlass",
-                RECT{ center + 10, 490, width - 42, 512 }, text, smallFont);
+                RECT{ center + 10, 588, width - 42, 610 }, text, smallFont);
 
             if (titleFont) DeleteObject(titleFont);
             if (sectionFont) DeleteObject(sectionFont);
@@ -2690,7 +2894,17 @@ catch {
                 return;
             }
 
-            if (y < 329 || y > 410)
+            if (y >= 354 && y <= 403 && x >= 24 && x < width - 24)
+            {
+                const int profileGap = 8;
+                const int profileWidth = (width - 48 - profileGap * 2) / 3;
+                const int profileIndex = std::clamp(
+                    (x - 24) / (profileWidth + profileGap), 0, 2);
+                SetPerformanceProfile(static_cast<PerformanceProfile>(profileIndex));
+                return;
+            }
+
+            if (y < 423 || y > 504)
                 return;
 
             const int gap = 10;
@@ -2804,7 +3018,7 @@ catch {
             {
                 const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
                 const DWORD exStyle = WS_EX_TOOLWINDOW;
-                RECT frame{ 0, 0, 640, 550 };
+                RECT frame{ 0, 0, 640, 660 };
                 AdjustWindowRectEx(&frame, style, FALSE, exStyle);
                 m_settingsWindow = CreateWindowExW(exStyle, kSettingsClass, L"FocusGlass Settings",
                     style, CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left,
@@ -2906,6 +3120,8 @@ catch {
         RECT m_cachedForegroundRect{};
         BlurMode m_blurMode{ BlurMode::FullDesktop };
         BlurMode m_cachedBlurMode{ BlurMode::FullDesktop };
+        PerformanceProfile m_performanceProfile{ PerformanceProfile::Balanced };
+        ULONGLONG m_lastRenderTick{};
         bool m_layoutCacheEnabled{ false };
         bool m_layoutDirty{ true };
         bool m_enabled{ false };
