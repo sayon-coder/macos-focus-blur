@@ -159,3 +159,17 @@ The v0.2.0 code is not yet compiled or runtime-tested on Windows. Validate shade
 - Replace implicit wide-character-to-narrow-string conversion for the release marker with explicit ASCII validation and conversion.
 - Reject unexpected non-ASCII release tags rather than silently narrowing characters.
 - Remove the MSVC C4244 conversion warning from the updater path.
+
+
+# WacOS-aware appearance integration
+
+- Added **Auto (follow WacOS)**, **Windows 11**, **macOS Sequoia**, **macOS Tahoe**, **macOS Golden Gate** and **Mac OS X Leopard** appearance profiles.
+- Auto reads `%APPDATA%\\Shell\\ajustes.txt` using WacOS's documented theme flags and follows its registered `WacOSTemaMudou` theme-change broadcast.
+- Added `Ctrl + Alt + V` to toggle between Auto (follow WacOS) and Windows 11. Manual appearance selection is available in the tray menu and persists under HKCU\\Software\\FocusGlass.
+- Added subtle profile-specific compositor saturation, tint and rounded-cutout tuning without changing the existing Full desktop blur / Overlap-only blur modes.
+- Explicitly recognizes WacOS Dock, menu bar, Control Center, Spotlight, Notification Center, Dynamic Island and related shell surfaces so the FocusGlass overlay cuts them out instead of blurring over them.
+- Replaced the fixed top-only menu-bar assumption with live WacOS menu-bar window bounds. WacOS can place its menu bar at the bottom; the old 30-pixel top safe area remains the fallback when WacOS is not detected.
+- Removed the obsolete Windhawk Dock class exception.
+- Added unit tests for WacOS theme-flag parsing, including BOM, CRLF, whitespace and theme-precedence cases.
+- This remains a Windows x64 application. The appearance profiles adapt its Windows UI behavior to WacOS; they do not constitute a native macOS port.
+- No WacOS source code or bundled third-party assets are copied into FocusGlass.
