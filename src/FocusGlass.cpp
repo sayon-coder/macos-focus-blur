@@ -98,7 +98,7 @@ namespace
     constexpr UINT kMenuAppearanceGoldenGate = 1024;
     constexpr UINT kMenuAppearanceLeopard = 1025;
     constexpr UINT kWdaExcludeFromCapture = 0x00000011;
-    constexpr int kTopSafeAreaPx = 30;       // Keeps the user's macOS-style top bar clear.
+    constexpr int kTopSafeAreaPx = 30;       // Legacy top-bar fallback when no WacOS shell is detected.
     constexpr int kMinBlurLevel = 1;
     constexpr int kMaxBlurLevel = 5;
     constexpr int kInitialBlurLevel = 1;
@@ -1281,8 +1281,12 @@ namespace
             L"MenuTahoePopup", L"MenuTestePopup", L"ShellMenuMac",
             L"ShellDonoDosMenus", L"ShellMesaDono"
         };
-        return std::any_of(std::begin(kWacOSClasses), std::end(kWacOSClasses),
-            [className](const wchar_t* candidate) { return wcscmp(className, candidate) == 0; });
+        for (const wchar_t* candidate : kWacOSClasses)
+        {
+            if (wcscmp(className, candidate) == 0)
+                return true;
+        }
+        return false;
     }
 
     bool IsWacOSMenuBarSurface(HWND hwnd) noexcept
@@ -2569,7 +2573,7 @@ catch {
             UpdateTrayTip(status.c_str());
 
             const std::wstring notification = std::wstring(L"Appearance: ") +
-                GetResolvedAppearanceName(m_resolvedAppearance);
+                GetAppearanceProfileName(profile) + L" - " + GetResolvedAppearanceName(m_resolvedAppearance);
             ShowBlurNotification(notification.c_str());
             InvalidateSettingsWindow();
             if (m_enabled)
