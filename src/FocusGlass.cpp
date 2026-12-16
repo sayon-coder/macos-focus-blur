@@ -13,6 +13,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include "GpuCompositor.h"
 #include "WindowGeometry.h"
+#include "WacOSAppearance.h"
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -32,6 +33,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -159,61 +161,26 @@ namespace
             if (!input)
                 return {};
 
+            const std::string settings(
+                std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
             WacOSThemeState state{};
             state.settingsFound = true;
-            bool liquidGlass = false;
-            bool goldenGate = false;
-            bool leopard = false;
-            std::string line;
-            bool firstLine = true;
-
-            while (std::getline(input, line))
+            switch (focusglass::wacos::ParseThemeSettings(settings))
             {
-                if (firstLine && line.size() >= 3 &&
-                    static_cast<unsigned char>(line[0]) == 0xEF &&
-                    static_cast<unsigned char>(line[1]) == 0xBB &&
-                    static_cast<unsigned char>(line[2]) == 0xBF)
-                    line.erase(0, 3);
-                firstLine = false;
-
-                if (!line.empty() && line.back() == '\r')
-                    line.pop_back();
-                const size_t separator = line.find('=');
-                if (separator == std::string::npos)
-                    continue;
-
-                std::string key = line.substr(0, separator);
-                std::string value = line.substr(separator + 1);
-                const auto trim = [](std::string& value)
-                {
-                    const size_t first = value.find_first_not_of(" \t");
-                    if (first == std::string::npos)
-                    {
-                        value.clear();
-                        return;
-                    }
-                    const size_t last = value.find_last_not_of(" \t");
-                    value = value.substr(first, last - first + 1);
-                };
-                trim(key);
-                trim(value);
-                const bool enabled = !value.empty() && value.front() == '1';
-
-                if (key == "liquid_glass") liquidGlass = enabled;
-                else if (key == "golden_gate") goldenGate = enabled;
-                else if (key == "leopard") leopard = enabled;
-            }
-
-            // Match WacOS's own precedence: Leopard only when Liquid Glass is
-            // off, Golden Gate when both Liquid Glass and Golden Gate are on.
-            if (leopard && !liquidGlass)
-                state.appearance = ResolvedAppearance::Leopard;
-            else if (liquidGlass && goldenGate)
-                state.appearance = ResolvedAppearance::GoldenGate;
-            else if (liquidGlass)
+            case focusglass::wacos::Theme::Tahoe:
                 state.appearance = ResolvedAppearance::Tahoe;
-            else
+                break;
+            case focusglass::wacos::Theme::GoldenGate:
+                state.appearance = ResolvedAppearance::GoldenGate;
+                break;
+            case focusglass::wacos::Theme::Leopard:
+                state.appearance = ResolvedAppearance::Leopard;
+                break;
+            case focusglass::wacos::Theme::Sequoia:
+            default:
                 state.appearance = ResolvedAppearance::Sequoia;
+                break;
+            }
             return state;
         }
         catch (...)
@@ -1334,11 +1301,13 @@ namespace
         return TRUE;
     }
 
-    bool AppendWacOSShellSurfaces(std::vector<RECT>& regions, const MonitorInfo& monitor)
+    bool AppendWacOSShellSurfaces(
+        std::vector<RECT>& regions, const MonitorInfo& monitor, bool& menuBarVisible)
     {
         WacOSSurfaceContext context{ &regions, monitor.bounds, false, false };
         EnumWindows(EnumWacOSShellSurfaces, reinterpret_cast<LPARAM>(&context));
-        return context.menuBarVisible && !context.overflow;
+        menuBarVisible = context.menuBarVisible;
+        return !context.overflow;
     }
 
     bool IsTransientForegroundSurface(HWND hwnd) noexcept
@@ -1523,7 +1492,14 @@ namespace
 
         // WacOS can position its menu bar at the top or bottom. Protect the
         // actual visible shell windows instead of assuming a fixed top strip.
-        const bool wacosMenuBarVisible = AppendWacOSShellSurfaces(layout.clearRegions, monitor);
+        bool wacosMenuBarVisible = false;
+        if (!AppendWacOSShellSurfaces(layout.clearRegions, monitor, wacosMenuBarVisible))
+        {
+            Log(L"FULL_LAYOUT skipped: WacOS shell surfaces exceeded the safe region limit.");
+            layout.clearRegions.clear();
+            layout.shouldBlur = false;
+            return layout;
+        }
         if (!wacosMenuBarVisible && !wacosEnvironmentDetected)
         {
             layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
