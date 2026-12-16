@@ -1237,16 +1237,16 @@ namespace
         wchar_t className[128]{};
         GetClassNameW(hwnd, className, ARRAYSIZE(className));
         constexpr const wchar_t* kWacOSClasses[] = {
-            L"ShellDock", L"ShellBarraDeMenus", L"ShellBarraVidro",
+            L"ShellDock", L"ShellDockFundo", L"ShellDockDono",
+            L"ShellDockMinimizadas", L"ShellDockArrasto",
+            L"ShellBarraDeMenus", L"ShellBarraVidro", L"ShellDonoDosMenus",
             L"ShellCentral", L"ShellCentralFundo", L"ShellCentralVeu",
-            L"ShellCentralGaleria", L"ShellCentralGaleriaFundo",
+            L"ShellCentralGaleria", L"ShellCentralGaleriaFundo", L"ShellCentralArrasto",
             L"ShellSpotlight", L"ShellSpotlightFundo",
             L"ShellNotificacoes", L"ShellNotificacoesFundo",
             L"ShellNotificacoesVeu", L"ShellBanner",
             L"ShellIlha", L"ShellIlhaFundo", L"ShellIlhaArrasto",
-            L"ShellDockArrasto", L"WacOSDockPrevia",
-            L"MenuTahoePopup", L"MenuTestePopup", L"ShellMenuMac",
-            L"ShellDonoDosMenus", L"ShellMesaDono"
+            L"WacOSDockPrevia", L"MenuTahoePopup", L"MenuTestePopup", L"ShellMenuMac"
         };
         for (const wchar_t* candidate : kWacOSClasses)
         {
@@ -1281,9 +1281,6 @@ namespace
             !IsWacOSShellSurface(hwnd))
             return TRUE;
 
-        if (IsWacOSMenuBarSurface(hwnd))
-            context->menuBarVisible = true;
-
         RECT bounds{};
         RECT clipped{};
         if (!GetVisibleFrameBounds(hwnd, bounds) ||
@@ -1291,6 +1288,10 @@ namespace
             return TRUE;
         if (clipped.right <= clipped.left || clipped.bottom <= clipped.top)
             return TRUE;
+
+        // Only a menu bar visible on this monitor replaces its legacy safe strip.
+        if (IsWacOSMenuBarSurface(hwnd))
+            context->menuBarVisible = true;
 
         if (context->regions->size() >= kMaxOverlapRegions)
         {
@@ -1372,6 +1373,7 @@ namespace
     struct ProtectedSurfaceContext
     {
         std::vector<RECT>* regions{};
+        RECT monitorBounds{};
         bool wacosMenuBarVisible{};
     };
 
@@ -1394,15 +1396,19 @@ namespace
             (extendedStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 ||
             GetWindow(hwnd, GW_OWNER) != nullptr;
         const bool wacosSurface = IsWacOSShellSurface(hwnd);
-        if (wacosSurface && IsWacOSMenuBarSurface(hwnd))
-            context->wacosMenuBarVisible = true;
         if (!utilitySurface && !wacosSurface && !IsTransientForegroundSurface(hwnd))
             return TRUE;
 
         RECT rect{};
-        if (GetVisibleFrameBounds(hwnd, rect) &&
-            rect.right > rect.left && rect.bottom > rect.top)
-            context->regions->push_back(rect);
+        RECT clipped{};
+        if (!GetVisibleFrameBounds(hwnd, rect) ||
+            !IntersectRect(&clipped, &rect, &context->monitorBounds) ||
+            clipped.right <= clipped.left || clipped.bottom <= clipped.top)
+            return TRUE;
+
+        if (wacosSurface && IsWacOSMenuBarSurface(hwnd))
+            context->wacosMenuBarVisible = true;
+        context->regions->push_back(clipped);
         return TRUE;
     }
 
@@ -1641,7 +1647,7 @@ namespace
 
         // Keep owned dialogs, utility windows and Windows shell flyouts sharp.
         // A single EnumWindows pass avoids rescanning the desktop once per app window.
-        ProtectedSurfaceContext protectedContext{ &layout.clearRegions, false };
+        ProtectedSurfaceContext protectedContext{ &layout.clearRegions, monitor.bounds, false };
         EnumWindows(EnumProtectedTransientSurfaces, reinterpret_cast<LPARAM>(&protectedContext));
         if (layout.clearRegions.size() > kMaxOverlapRegions)
         {
