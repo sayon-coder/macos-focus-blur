@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string_view>
 
 namespace focusglass::wacos
@@ -23,7 +24,7 @@ namespace focusglass::wacos
 
         while (!contents.empty())
         {
-            const size_t newline = contents.find('\n');
+            const std::size_t newline = contents.find('\n');
             std::string_view line = contents.substr(0, newline);
             if (newline == std::string_view::npos)
                 contents = {};
@@ -40,11 +41,11 @@ namespace focusglass::wacos
             if (!line.empty() && line.back() == '\r')
                 line.remove_suffix(1);
 
-            const size_t first = line.find_first_not_of(" \t");
+            const std::size_t first = line.find_first_not_of(" \t");
             if (first == std::string_view::npos)
                 continue;
             line.remove_prefix(first);
-            const size_t separator = line.find('=');
+            const std::size_t separator = line.find('=');
             if (separator == std::string_view::npos)
                 continue;
 
@@ -52,14 +53,14 @@ namespace focusglass::wacos
             std::string_view value = line.substr(separator + 1);
             const auto trim = [](std::string_view& text)
             {
-                const size_t begin = text.find_first_not_of(" \t");
+                const std::size_t begin = text.find_first_not_of(" \t");
                 if (begin == std::string_view::npos)
                 {
                     text = {};
                     return;
                 }
                 text.remove_prefix(begin);
-                const size_t end = text.find_last_not_of(" \t");
+                const std::size_t end = text.find_last_not_of(" \t");
                 text = text.substr(0, end + 1);
             };
             trim(key);
