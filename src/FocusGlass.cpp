@@ -13,6 +13,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include "GpuCompositor.h"
 #include "WindowGeometry.h"
+#include "WacOSAppearance.h"
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -32,6 +33,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -77,6 +79,7 @@ namespace
     constexpr UINT kHotkeyIncreaseBlur = 3;
     constexpr UINT kHotkeyDecreaseBlur = 4;
     constexpr UINT kHotkeyToggleBlurMode = 5;
+    constexpr UINT kHotkeyToggleAppearance = 6;
     constexpr UINT kMenuToggle = 1001;
     constexpr UINT kMenuExit = 1002;
     constexpr UINT kMenuIncreaseBlur = 1003;
@@ -90,8 +93,14 @@ namespace
     constexpr UINT kMenuProfileResponsive = 1011;
     constexpr UINT kMenuProfileBalanced = 1012;
     constexpr UINT kMenuProfileBatterySaver = 1013;
+    constexpr UINT kMenuAppearanceAuto = 1020;
+    constexpr UINT kMenuAppearanceWindows = 1021;
+    constexpr UINT kMenuAppearanceSequoia = 1022;
+    constexpr UINT kMenuAppearanceTahoe = 1023;
+    constexpr UINT kMenuAppearanceGoldenGate = 1024;
+    constexpr UINT kMenuAppearanceLeopard = 1025;
     constexpr UINT kWdaExcludeFromCapture = 0x00000011;
-    constexpr int kTopSafeAreaPx = 30;       // Keeps the user's macOS-style top bar clear.
+    constexpr int kTopSafeAreaPx = 30;       // Legacy top-bar fallback when no WacOS shell is detected.
     constexpr int kMinBlurLevel = 1;
     constexpr int kMaxBlurLevel = 5;
     constexpr int kInitialBlurLevel = 1;
@@ -109,6 +118,183 @@ namespace
         Balanced = 1,
         BatterySaver = 2
     };
+
+    enum class AppearanceProfile : DWORD
+    {
+        Auto = 0,
+        Windows11 = 1,
+        MacOSSequoia = 2,
+        MacOSTahoe = 3,
+        MacOSGoldenGate = 4,
+        MacOSLeopard = 5
+    };
+
+    enum class ResolvedAppearance : DWORD
+    {
+        Windows11 = 0,
+        Sequoia = 1,
+        Tahoe = 2,
+        GoldenGate = 3,
+        Leopard = 4
+    };
+
+    struct WacOSThemeState
+    {
+        bool settingsFound{};
+        ResolvedAppearance appearance{ ResolvedAppearance::Sequoia };
+    };
+
+    WacOSThemeState ReadWacOSThemeState() noexcept
+    {
+        try
+        {
+            wchar_t appData[32768]{};
+            const DWORD length = GetEnvironmentVariableW(L"APPDATA", appData, ARRAYSIZE(appData));
+            if (length == 0 || length >= ARRAYSIZE(appData))
+                return {};
+
+            std::filesystem::path settingsPath(std::wstring(appData, length));
+            settingsPath /= L"Shell";
+            settingsPath /= L"ajustes.txt";
+
+            std::ifstream input(settingsPath, std::ios::binary);
+            if (!input)
+                return {};
+
+            const std::string settings{
+                std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+            WacOSThemeState state{};
+            state.settingsFound = true;
+            switch (focusglass::wacos::ParseThemeSettings(settings))
+            {
+            case focusglass::wacos::Theme::Tahoe:
+                state.appearance = ResolvedAppearance::Tahoe;
+                break;
+            case focusglass::wacos::Theme::GoldenGate:
+                state.appearance = ResolvedAppearance::GoldenGate;
+                break;
+            case focusglass::wacos::Theme::Leopard:
+                state.appearance = ResolvedAppearance::Leopard;
+                break;
+            case focusglass::wacos::Theme::Sequoia:
+            default:
+                state.appearance = ResolvedAppearance::Sequoia;
+                break;
+            }
+            return state;
+        }
+        catch (...)
+        {
+            return {};
+        }
+    }
+
+    AppearanceProfile LoadAppearanceProfile() noexcept
+    {
+        DWORD stored = static_cast<DWORD>(AppearanceProfile::Auto);
+        DWORD size = sizeof(stored);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\FocusGlass", L"AppearanceProfile",
+            RRF_RT_REG_DWORD, nullptr, &stored, &size) == ERROR_SUCCESS &&
+            stored <= static_cast<DWORD>(AppearanceProfile::MacOSLeopard))
+            return static_cast<AppearanceProfile>(stored);
+        return AppearanceProfile::Auto;
+    }
+
+    bool SaveAppearanceProfile(AppearanceProfile profile) noexcept
+    {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\FocusGlass", 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+            return false;
+
+        const DWORD stored = static_cast<DWORD>(profile);
+        const LONG result = RegSetValueExW(key, L"AppearanceProfile", 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&stored), sizeof(stored));
+        RegCloseKey(key);
+        return result == ERROR_SUCCESS;
+    }
+
+    ResolvedAppearance ResolveAppearance(AppearanceProfile profile, const WacOSThemeState& wacos) noexcept
+    {
+        switch (profile)
+        {
+        case AppearanceProfile::Windows11: return ResolvedAppearance::Windows11;
+        case AppearanceProfile::MacOSSequoia: return ResolvedAppearance::Sequoia;
+        case AppearanceProfile::MacOSTahoe: return ResolvedAppearance::Tahoe;
+        case AppearanceProfile::MacOSGoldenGate: return ResolvedAppearance::GoldenGate;
+        case AppearanceProfile::MacOSLeopard: return ResolvedAppearance::Leopard;
+        case AppearanceProfile::Auto:
+        default:
+            return wacos.settingsFound ? wacos.appearance : ResolvedAppearance::Windows11;
+        }
+    }
+
+    const wchar_t* GetAppearanceProfileName(AppearanceProfile profile) noexcept
+    {
+        switch (profile)
+        {
+        case AppearanceProfile::Windows11: return L"Windows 11";
+        case AppearanceProfile::MacOSSequoia: return L"macOS Sequoia";
+        case AppearanceProfile::MacOSTahoe: return L"macOS Tahoe";
+        case AppearanceProfile::MacOSGoldenGate: return L"macOS Golden Gate";
+        case AppearanceProfile::MacOSLeopard: return L"Mac OS X Leopard";
+        case AppearanceProfile::Auto:
+        default: return L"Auto (follow WacOS)";
+        }
+    }
+
+    const wchar_t* GetResolvedAppearanceName(ResolvedAppearance appearance) noexcept
+    {
+        switch (appearance)
+        {
+        case ResolvedAppearance::Sequoia: return L"macOS Sequoia";
+        case ResolvedAppearance::Tahoe: return L"macOS Tahoe";
+        case ResolvedAppearance::GoldenGate: return L"macOS Golden Gate";
+        case ResolvedAppearance::Leopard: return L"Mac OS X Leopard";
+        case ResolvedAppearance::Windows11:
+        default: return L"Windows 11";
+        }
+    }
+
+    focusglass::GlassTuning GetGlassTuning(ResolvedAppearance appearance) noexcept
+    {
+        focusglass::GlassTuning tuning{};
+        switch (appearance)
+        {
+        case ResolvedAppearance::Tahoe:
+            tuning.saturation = 1.28f;
+            tuning.tintStrength = 0.045f;
+            tuning.cornerRadius = 18.0f;
+            tuning.tint = { 0.70f, 0.78f, 0.88f, 1.0f };
+            break;
+        case ResolvedAppearance::GoldenGate:
+            tuning.saturation = 1.34f;
+            tuning.tintStrength = 0.055f;
+            tuning.cornerRadius = 20.0f;
+            tuning.tint = { 0.84f, 0.78f, 0.70f, 1.0f };
+            break;
+        case ResolvedAppearance::Leopard:
+            tuning.saturation = 1.02f;
+            tuning.tintStrength = 0.025f;
+            tuning.cornerRadius = 8.0f;
+            tuning.tint = { 0.64f, 0.76f, 0.94f, 1.0f };
+            break;
+        case ResolvedAppearance::Sequoia:
+            tuning.saturation = 1.07f;
+            tuning.tintStrength = 0.012f;
+            tuning.cornerRadius = 12.0f;
+            tuning.tint = { 0.78f, 0.83f, 0.90f, 1.0f };
+            break;
+        case ResolvedAppearance::Windows11:
+        default:
+            tuning.saturation = 1.0f;
+            tuning.tintStrength = 0.0f;
+            tuning.cornerRadius = 10.0f;
+            tuning.tint = { 1.0f, 1.0f, 1.0f, 1.0f };
+            break;
+        }
+        return tuning;
+    }
 
     constexpr UINT GetFrameIntervalMs(PerformanceProfile profile) noexcept
     {
@@ -205,6 +391,7 @@ namespace
     HWND g_overlayWindow = nullptr;
     std::atomic<bool> g_refreshMessagePending{ false };
     std::mutex g_logMutex;
+    UINT g_wacosThemeChangedMessage{};
 
     constexpr wchar_t kLatestReleaseApiUrl[] =
         L"https://api.github.com/repos/sayon-coder/macos-focus-blur/releases/latest";
@@ -1042,10 +1229,96 @@ namespace
     };
 
 
+    bool IsWacOSShellSurface(HWND hwnd) noexcept
+    {
+        if (!hwnd)
+            return false;
+
+        wchar_t className[128]{};
+        GetClassNameW(hwnd, className, ARRAYSIZE(className));
+        constexpr const wchar_t* kWacOSClasses[] = {
+            L"ShellDock", L"ShellDockFundo", L"ShellDockDono",
+            L"ShellDockMinimizadas", L"ShellDockArrasto",
+            L"ShellBarraDeMenus", L"ShellBarraVidro", L"ShellDonoDosMenus",
+            L"ShellCentral", L"ShellCentralFundo", L"ShellCentralVeu",
+            L"ShellCentralGaleria", L"ShellCentralGaleriaFundo", L"ShellCentralArrasto",
+            L"ShellSpotlight", L"ShellSpotlightFundo",
+            L"ShellNotificacoes", L"ShellNotificacoesFundo",
+            L"ShellNotificacoesVeu", L"ShellBanner",
+            L"ShellIlha", L"ShellIlhaFundo", L"ShellIlhaArrasto",
+            L"WacOSDockPrevia", L"MenuTahoePopup", L"MenuTestePopup", L"ShellMenuMac"
+        };
+        for (const wchar_t* candidate : kWacOSClasses)
+        {
+            if (wcscmp(className, candidate) == 0)
+                return true;
+        }
+        return false;
+    }
+
+    bool IsWacOSMenuBarSurface(HWND hwnd) noexcept
+    {
+        if (!hwnd)
+            return false;
+        wchar_t className[128]{};
+        GetClassNameW(hwnd, className, ARRAYSIZE(className));
+        return wcscmp(className, L"ShellBarraDeMenus") == 0 ||
+            wcscmp(className, L"ShellBarraVidro") == 0;
+    }
+
+    struct WacOSSurfaceContext
+    {
+        std::vector<RECT>* regions{};
+        RECT monitorBounds{};
+        bool menuBarVisible{};
+        bool overflow{};
+    };
+
+    BOOL CALLBACK EnumWacOSShellSurfaces(HWND hwnd, LPARAM parameter)
+    {
+        auto* context = reinterpret_cast<WacOSSurfaceContext*>(parameter);
+        if (!context || !context->regions || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+            !IsWacOSShellSurface(hwnd))
+            return TRUE;
+
+        RECT bounds{};
+        RECT clipped{};
+        if (!GetVisibleFrameBounds(hwnd, bounds) ||
+            !IntersectRect(&clipped, &bounds, &context->monitorBounds))
+            return TRUE;
+        if (clipped.right <= clipped.left || clipped.bottom <= clipped.top)
+            return TRUE;
+
+        // Only a menu bar visible on this monitor replaces its legacy safe strip.
+        if (IsWacOSMenuBarSurface(hwnd))
+            context->menuBarVisible = true;
+
+        if (context->regions->size() >= kMaxOverlapRegions)
+        {
+            context->overflow = true;
+            return FALSE;
+        }
+        context->regions->push_back(clipped);
+        return TRUE;
+    }
+
+    bool AppendWacOSShellSurfaces(
+        std::vector<RECT>& regions, const MonitorInfo& monitor, bool& menuBarVisible)
+    {
+        WacOSSurfaceContext context{ &regions, monitor.bounds, false, false };
+        EnumWindows(EnumWacOSShellSurfaces, reinterpret_cast<LPARAM>(&context));
+        menuBarVisible = context.menuBarVisible;
+        return !context.overflow;
+    }
+
     bool IsTransientForegroundSurface(HWND hwnd) noexcept
     {
         if (!hwnd)
             return false;
+
+        // WacOS popovers and shell surfaces are transient UI, not app windows.
+        if (IsWacOSShellSurface(hwnd))
+            return true;
 
         // Tool windows and owned windows are transient surfaces (menus, flyouts,
         // utility popups). Their background should be blurred across the display,
@@ -1100,6 +1373,8 @@ namespace
     struct ProtectedSurfaceContext
     {
         std::vector<RECT>* regions{};
+        RECT monitorBounds{};
+        bool wacosMenuBarVisible{};
     };
 
     BOOL CALLBACK EnumProtectedTransientSurfaces(HWND hwnd, LPARAM parameter)
@@ -1120,15 +1395,20 @@ namespace
         const bool utilitySurface =
             (extendedStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 ||
             GetWindow(hwnd, GW_OWNER) != nullptr;
-        const bool customDockSurface =
-            wcscmp(className, L"WindhawkMacIslandDockPanel") == 0;
-        if (!utilitySurface && !customDockSurface && !IsTransientForegroundSurface(hwnd))
+        const bool wacosSurface = IsWacOSShellSurface(hwnd);
+        if (!utilitySurface && !wacosSurface && !IsTransientForegroundSurface(hwnd))
             return TRUE;
 
         RECT rect{};
-        if (GetVisibleFrameBounds(hwnd, rect) &&
-            rect.right > rect.left && rect.bottom > rect.top)
-            context->regions->push_back(rect);
+        RECT clipped{};
+        if (!GetVisibleFrameBounds(hwnd, rect) ||
+            !IntersectRect(&clipped, &rect, &context->monitorBounds) ||
+            clipped.right <= clipped.left || clipped.bottom <= clipped.top)
+            return TRUE;
+
+        if (wacosSurface && IsWacOSMenuBarSurface(hwnd))
+            context->wacosMenuBarVisible = true;
+        context->regions->push_back(clipped);
         return TRUE;
     }
 
@@ -1141,7 +1421,7 @@ namespace
     }
 
     WindowLayout BuildWindowLayout(HWND overlayWindow, HWND foreground, const RECT& foregroundRect,
-        const MonitorInfo& monitor)
+        const MonitorInfo& monitor, bool wacosEnvironmentDetected)
     {
         WindowLayout layout;
         std::vector<TopLevelWindowRecord> windows;
@@ -1216,9 +1496,21 @@ namespace
             return TRUE;
         }, reinterpret_cast<LPARAM>(&taskbarContext));
 
-        // Preserve the user's custom macOS-style menu bar near the top edge.
-        layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
-            monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        // WacOS can position its menu bar at the top or bottom. Protect the
+        // actual visible shell windows instead of assuming a fixed top strip.
+        bool wacosMenuBarVisible = false;
+        if (!AppendWacOSShellSurfaces(layout.clearRegions, monitor, wacosMenuBarVisible))
+        {
+            Log(L"FULL_LAYOUT skipped: WacOS shell surfaces exceeded the safe region limit.");
+            layout.clearRegions.clear();
+            layout.shouldBlur = false;
+            return layout;
+        }
+        if (!wacosMenuBarVisible && !wacosEnvironmentDetected)
+        {
+            layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
+                monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        }
 
         // Fixed-size GPU mask buffers must never silently truncate sharp regions.
         if (layout.clearRegions.size() > kMaxOverlapRegions + 1)
@@ -1232,7 +1524,7 @@ namespace
         return layout;
     }
 
-    WindowLayout BuildOverlapOnlyLayout(const MonitorInfo& monitor)
+    WindowLayout BuildOverlapOnlyLayout(const MonitorInfo& monitor, bool wacosEnvironmentDetected)
     {
         WindowLayout layout;
         std::vector<TopLevelWindowRecord> windows;
@@ -1243,11 +1535,6 @@ namespace
             [&monitor](TopLevelWindowRecord& window)
             {
                 if (IsTransientForegroundSurface(window.hwnd))
-                    return true;
-
-                wchar_t className[128]{};
-                GetClassNameW(window.hwnd, className, ARRAYSIZE(className));
-                if (wcscmp(className, L"WindhawkMacIslandDockPanel") == 0)
                     return true;
 
                 RECT clipped{};
@@ -1360,7 +1647,7 @@ namespace
 
         // Keep owned dialogs, utility windows and Windows shell flyouts sharp.
         // A single EnumWindows pass avoids rescanning the desktop once per app window.
-        ProtectedSurfaceContext protectedContext{ &layout.clearRegions };
+        ProtectedSurfaceContext protectedContext{ &layout.clearRegions, monitor.bounds, false };
         EnumWindows(EnumProtectedTransientSurfaces, reinterpret_cast<LPARAM>(&protectedContext));
         if (layout.clearRegions.size() > kMaxOverlapRegions)
         {
@@ -1386,8 +1673,14 @@ namespace
             return TRUE;
         }, reinterpret_cast<LPARAM>(&taskbarContext));
 
-        layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
-            monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        // WacOS menu bars can be bottom-docked. Their real window rectangles
+        // are already in the protected-surface mask above; do not reserve the
+        // top of the screen when the WacOS settings file is present.
+        if (!protectedContext.wacosMenuBarVisible && !wacosEnvironmentDetected)
+        {
+            layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
+                monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        }
 
         if (layout.clearRegions.size() > kMaxOverlapRegions)
         {
@@ -1490,6 +1783,11 @@ namespace
             m_monitor = GetPrimaryMonitor();
             m_blurMode = LoadBlurMode();
             m_performanceProfile = LoadPerformanceProfile();
+            m_appearanceProfile = LoadAppearanceProfile();
+            const WacOSThemeState initialWacOSTheme = ReadWacOSThemeState();
+            m_wacosEnvironmentDetected = initialWacOSTheme.settingsFound;
+            m_resolvedAppearance = ResolveAppearance(m_appearanceProfile, initialWacOSTheme);
+            g_wacosThemeChangedMessage = RegisterWindowMessageW(L"WacOSTemaMudou");
             RegisterHostWindow();
             RegisterOverlayWindow();
             RegisterSettingsWindowClass();
@@ -1508,6 +1806,8 @@ namespace
                 L"Ctrl+Alt+Down blur-decrease hotkey");
             RegisterAppHotKey(m_host, kHotkeyToggleBlurMode, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M',
                 L"Ctrl+Alt+M blur-mode toggle hotkey");
+            RegisterAppHotKey(m_host, kHotkeyToggleAppearance, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V',
+                L"Ctrl+Alt+V appearance-profile toggle hotkey");
 
             m_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                 nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -1520,6 +1820,9 @@ namespace
                 Log(L"One or more window event hooks could not be installed; using per-frame window detection.");
 
             AddTrayIcon();
+            const std::wstring initialAppearanceTip = std::wstring(L"FocusGlass - ") +
+                GetResolvedAppearanceName(m_resolvedAppearance) + L" appearance";
+            UpdateTrayTip(initialAppearanceTip.c_str());
             if (IsWinGetManagedInstall())
             {
                 Log(L"WinGet-managed installation detected. In-app updates are disabled; use winget upgrade --all.");
@@ -1579,6 +1882,12 @@ namespace
             }
             if (!self) return DefWindowProcW(hwnd, message, wParam, lParam);
 
+            if (g_wacosThemeChangedMessage != 0 && message == g_wacosThemeChangedMessage)
+            {
+                self->RefreshAppearanceFromWacOS();
+                return 0;
+            }
+
             switch (message)
             {
             case WM_HOTKEY:
@@ -1587,6 +1896,7 @@ namespace
                 else if (wParam == kHotkeyIncreaseBlur) self->AdjustBlur(+1);
                 else if (wParam == kHotkeyDecreaseBlur) self->AdjustBlur(-1);
                 else if (wParam == kHotkeyToggleBlurMode) self->ToggleBlurMode();
+                else if (wParam == kHotkeyToggleAppearance) self->ToggleAppearanceProfile();
                 return 0;
             case WM_COMMAND:
                 if (LOWORD(wParam) == kMenuToggle) self->Toggle();
@@ -1605,6 +1915,18 @@ namespace
                     self->SetPerformanceProfile(PerformanceProfile::Balanced);
                 else if (LOWORD(wParam) == kMenuProfileBatterySaver)
                     self->SetPerformanceProfile(PerformanceProfile::BatterySaver);
+                else if (LOWORD(wParam) == kMenuAppearanceAuto)
+                    self->SetAppearanceProfile(AppearanceProfile::Auto);
+                else if (LOWORD(wParam) == kMenuAppearanceWindows)
+                    self->SetAppearanceProfile(AppearanceProfile::Windows11);
+                else if (LOWORD(wParam) == kMenuAppearanceSequoia)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSSequoia);
+                else if (LOWORD(wParam) == kMenuAppearanceTahoe)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSTahoe);
+                else if (LOWORD(wParam) == kMenuAppearanceGoldenGate)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSGoldenGate);
+                else if (LOWORD(wParam) == kMenuAppearanceLeopard)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSLeopard);
                 return 0;
             case kTrayMessage:
                 if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) self->ShowTrayMenu();
@@ -1891,6 +2213,33 @@ namespace
             GetCursorPos(&point);
             HMENU menu = CreatePopupMenu();
             if (!menu) return;
+
+            HMENU appearanceMenu = CreatePopupMenu();
+            if (appearanceMenu)
+            {
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::Auto ? MF_CHECKED : 0),
+                    kMenuAppearanceAuto, L"Auto (follow WacOS)");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::Windows11 ? MF_CHECKED : 0),
+                    kMenuAppearanceWindows, L"Windows 11");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSSequoia ? MF_CHECKED : 0),
+                    kMenuAppearanceSequoia, L"macOS Sequoia");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSTahoe ? MF_CHECKED : 0),
+                    kMenuAppearanceTahoe, L"macOS Tahoe (Liquid Glass)");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSGoldenGate ? MF_CHECKED : 0),
+                    kMenuAppearanceGoldenGate, L"macOS Golden Gate (Liquid Glass)");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSLeopard ? MF_CHECKED : 0),
+                    kMenuAppearanceLeopard, L"Mac OS X Leopard (Aqua)");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(appearanceMenu),
+                    L"Appearance (Ctrl+Alt+V toggles Auto / Windows 11)");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
+
             HMENU blurModeMenu = CreatePopupMenu();
             if (blurModeMenu)
             {
@@ -2192,6 +2541,59 @@ catch {
                 RenderLatest();
         }
 
+        void SetAppearanceProfile(AppearanceProfile profile)
+        {
+            const WacOSThemeState wacos = ReadWacOSThemeState();
+            m_wacosEnvironmentDetected = wacos.settingsFound;
+            m_appearanceProfile = profile;
+            m_resolvedAppearance = ResolveAppearance(profile, wacos);
+            m_layoutDirty = true;
+            m_cachedForegroundWindow = nullptr;
+            m_lastRenderTick = 0;
+            if (!SaveAppearanceProfile(profile))
+                Log(L"Could not persist the selected appearance profile.");
+
+            const std::wstring status = std::wstring(L"FocusGlass - ") +
+                GetResolvedAppearanceName(m_resolvedAppearance) + L" appearance";
+            UpdateTrayTip(status.c_str());
+
+            const std::wstring notification = std::wstring(L"Appearance: ") +
+                GetAppearanceProfileName(profile) + L" - " + GetResolvedAppearanceName(m_resolvedAppearance);
+            ShowBlurNotification(notification.c_str());
+            InvalidateSettingsWindow();
+            if (m_enabled)
+                RenderLatest();
+        }
+
+        void ToggleAppearanceProfile()
+        {
+            SetAppearanceProfile(m_appearanceProfile == AppearanceProfile::Windows11
+                ? AppearanceProfile::Auto
+                : AppearanceProfile::Windows11);
+        }
+
+        void RefreshAppearanceFromWacOS()
+        {
+            const WacOSThemeState wacos = ReadWacOSThemeState();
+            const bool environmentChanged = m_wacosEnvironmentDetected != wacos.settingsFound;
+            const ResolvedAppearance next = ResolveAppearance(m_appearanceProfile, wacos);
+            m_wacosEnvironmentDetected = wacos.settingsFound;
+            if (next == m_resolvedAppearance && !environmentChanged)
+                return;
+
+            m_resolvedAppearance = next;
+            m_layoutDirty = true;
+            m_cachedForegroundWindow = nullptr;
+            m_lastRenderTick = 0;
+            const std::wstring status = std::wstring(L"FocusGlass - ") +
+                GetResolvedAppearanceName(m_resolvedAppearance) + L" appearance";
+            UpdateTrayTip(status.c_str());
+            InvalidateSettingsWindow();
+            if (m_enabled)
+                RenderLatest();
+            Log(std::wstring(L"WacOS appearance changed: ") + GetResolvedAppearanceName(m_resolvedAppearance));
+        }
+
         void SetPerformanceProfile(PerformanceProfile profile)
         {
             if (m_performanceProfile == profile)
@@ -2485,13 +2887,14 @@ catch {
             {
                 if (overlapOnly)
                 {
-                    m_cachedLayout = BuildOverlapOnlyLayout(m_monitor);
+                    m_cachedLayout = BuildOverlapOnlyLayout(m_monitor, m_wacosEnvironmentDetected);
                     m_cachedForegroundWindow = nullptr;
                     m_cachedForegroundRect = RECT{};
                 }
                 else
                 {
-                    m_cachedLayout = BuildWindowLayout(m_overlay, foreground, foregroundRect, m_monitor);
+                    m_cachedLayout = BuildWindowLayout(
+                        m_overlay, foreground, foregroundRect, m_monitor, m_wacosEnvironmentDetected);
                     m_cachedForegroundWindow = foreground;
                     m_cachedForegroundRect = foregroundRect;
                 }
@@ -2539,8 +2942,9 @@ catch {
             try
             {
                 // The retained WGC frame keeps the source texture valid until CopyResource completes.
+                const focusglass::GlassTuning glassTuning = GetGlassTuning(m_resolvedAppearance);
                 m_compositor->Render(frame->texture.get(), m_monitor.bounds, layout.clearRegions,
-                    m_blurLevel->load(std::memory_order_relaxed), layout.blurRegions);
+                    m_blurLevel->load(std::memory_order_relaxed), layout.blurRegions, glassTuning);
                 m_lastRenderTick = GetTickCount64();
                 ShowWindow(m_overlay, SW_SHOWNOACTIVATE);
             }
@@ -3091,6 +3495,7 @@ catch {
             UnregisterHotKey(m_host, kHotkeyIncreaseBlur);
             UnregisterHotKey(m_host, kHotkeyDecreaseBlur);
             UnregisterHotKey(m_host, kHotkeyToggleBlurMode);
+            UnregisterHotKey(m_host, kHotkeyToggleAppearance);
             if (m_tray.hWnd) Shell_NotifyIconW(NIM_DELETE, &m_tray);
             if (m_settingsWindow) DestroyWindow(m_settingsWindow);
             if (m_ownedTrayIcon) DestroyIcon(m_ownedTrayIcon);
@@ -3121,6 +3526,9 @@ catch {
         BlurMode m_blurMode{ BlurMode::FullDesktop };
         BlurMode m_cachedBlurMode{ BlurMode::FullDesktop };
         PerformanceProfile m_performanceProfile{ PerformanceProfile::Balanced };
+        AppearanceProfile m_appearanceProfile{ AppearanceProfile::Auto };
+        ResolvedAppearance m_resolvedAppearance{ ResolvedAppearance::Windows11 };
+        bool m_wacosEnvironmentDetected{ false };
         ULONGLONG m_lastRenderTick{};
         bool m_layoutCacheEnabled{ false };
         bool m_layoutDirty{ true };

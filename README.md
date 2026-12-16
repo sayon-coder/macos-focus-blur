@@ -24,14 +24,16 @@ CI package versions use the format `1.0.0.<GitHub Actions run number>`. A succes
 - **Foreground preservation:** The active application remains sharp with a rounded-corner cutout and a medium soft drop shadow.
 - **Window-aware layout:** Overlapping background windows are blurred. Independent side-by-side windows remain sharp for normal application foregrounds.
 - **Shell flyouts:** Quick Settings and other recognized transient shell surfaces trigger blur behind the flyout instead of leaving unrelated background windows sharp beside it. The code recognizes the legacy `ShellExperienceHost.exe` host and the Windows 11 `ShellHost.exe` / `ControlCenterWindow` host, as well as Start and Search shell hosts.
-- **Protected UI regions:** Owned popups, Windows taskbars, and the top 30-pixel safe area are excluded from the blur. The top safe area preserves the custom macOS-style menu bar used on the developer's desktop.
+- **Protected UI regions:** Owned popups, Windows taskbars, and recognized WacOS shell surfaces (menu bar, Dock, Control Center, Spotlight, Notification Center, Dynamic Island and related backdrops) are kept sharp. When WacOS is not detected, the legacy 30-pixel top-bar safe area remains available; when WacOS is detected, FocusGlass protects the actual visible menu-bar window, whether it is positioned at the top or bottom.
 - **Click-through overlay:** The overlay does not take focus or block interaction with the applications underneath it.
 - **Adaptive capture lifecycle:** Window-event tracking remains active while idle, but Windows Graphics Capture and the GPU compositor are initialized only while an eligible blur target exists. When a blur target disappears, resources are released after a short grace period to avoid GPU recreation churn during window dragging. A low-frequency idle poll is used only if Windows event hooks cannot all be installed.
 - **Render-efficiency profiles:** Responsive follows the display's normal presentation cadence; Balanced caps compositor presentation at 30 FPS; Battery saver caps it at 20 FPS. The selected profile is persisted. These profiles limit GPU rendering/presentation work, not the incoming Windows Graphics Capture callback rate.
 - **Capture-loop protection:** The overlay is excluded from screen capture. FocusGlass refuses to start if Windows does not allow this protection.
 - **Sleep/display recovery:** FocusGlass releases graphics resources before system suspend and attempts to recreate capture and compositor resources after resume or a display-configuration change.
 - **Single-instance guard:** A named mutex prevents multiple FocusGlass overlays from running at once.
-- **Tray controls and global shortcuts:** Pause, resume, exit, change blur strength, configure sign-in startup, and check for updates without opening a settings window.
+- **Appearance-adaptive compositor:** Windows 11 and WacOS/macOS-style appearances use the same native capture and blur pipeline with subtle profile-specific saturation, tint and corner treatment.
+- **Live WacOS theme integration:** Auto appearance reads `%APPDATA%\\Shell\\ajustes.txt` and follows WacOS's Sequoia, Tahoe, Golden Gate or Leopard theme. FocusGlass listens for WacOS's registered `WacOSTemaMudou` broadcast, so theme changes apply without restarting FocusGlass.
+- **Tray controls and global shortcuts:** Pause, resume, exit, change blur strength, choose the desktop appearance, configure sign-in startup, and check for updates without opening a settings window.
 
 ## Controls
 
@@ -42,11 +44,29 @@ CI package versions use the format `1.0.0.<GitHub Actions run number>`. A succes
 | Increase blur strength | `Ctrl + Alt + Up` |
 | Decrease blur strength | `Ctrl + Alt + Down` |
 | Toggle between Full desktop blur and Overlap-only app blur | `Ctrl + Alt + M` |
+| Toggle Auto (WacOS) / Windows 11 appearance | `Ctrl + Alt + V` |
+| Choose appearance profile | Tray menu → Appearance |
 | Performance profile | Tray menu → Performance profile, or Settings |
 | Pause or resume | Left-click the FocusGlass tray icon |
 | Open the menu | Right-click the FocusGlass tray icon |
 
 Blur strength has five levels. Level 1 is the default. The tray notification and menu show the current level. Blur strength currently resets to Level 1 when the application restarts.
+
+## Desktop-shell appearance profiles
+
+The **Appearance** tray submenu provides six choices:
+
+- **Auto (follow WacOS):** the default. If `%APPDATA%\\Shell\\ajustes.txt` exists, FocusGlass reads the public WacOS theme flags and maps them to Sequoia, Tahoe, Golden Gate or Leopard. If the WacOS settings file is absent, Auto uses the Windows 11 appearance.
+- **Windows 11:** neutral saturation and the existing Windows-style blur treatment.
+- **macOS Sequoia, macOS Tahoe, macOS Golden Gate and Mac OS X Leopard:** manually select a visual material profile. Tahoe and Golden Gate use a restrained higher-saturation glass treatment; Sequoia and Leopard use their own subtler tuning.
+
+WacOS stores its theme in `ajustes.txt` and broadcasts the registered Windows message `WacOSTemaMudou` after a theme change. FocusGlass listens for that message in Auto mode and refreshes the appearance without restarting. The current WacOS window-class names are also recognized so its Dock, menu bar, Control Center, Spotlight, notifications and Dynamic Island remain visible above the blur. The menu bar is protected using its live window rectangle, not a hard-coded top-edge strip; this also supports WacOS configurations that place the menu bar at the bottom.
+
+Press `Ctrl + Alt + V` to switch between Auto (follow WacOS) and Windows 11. The tray submenu lets you choose any of the six profiles directly. The choice is saved in `HKCU\\Software\\FocusGlass`.
+
+**Platform scope:** these appearance profiles let the Windows FocusGlass executable adapt to Windows 11 or a macOS-like WacOS desktop running on Windows. This does not make the current executable a native macOS application. A native macOS build would require a separate capture, window-tracking and GPU-rendering backend using macOS APIs such as ScreenCaptureKit and Metal.
+
+The integration reads WacOS's settings file and identifies its documented Win32 window classes; it does not copy WacOS source code, fonts, icons or other bundled assets.
 
 Performance profiles are persisted in HKCU\\Software\\FocusGlass:
 - **Responsive:** no additional application-side frame-rate cap; presentation remains synchronized with the display.
