@@ -77,6 +77,7 @@ namespace
     constexpr UINT kHotkeyIncreaseBlur = 3;
     constexpr UINT kHotkeyDecreaseBlur = 4;
     constexpr UINT kHotkeyToggleBlurMode = 5;
+    constexpr UINT kHotkeyToggleAppearance = 6;
     constexpr UINT kMenuToggle = 1001;
     constexpr UINT kMenuExit = 1002;
     constexpr UINT kMenuIncreaseBlur = 1003;
@@ -90,6 +91,12 @@ namespace
     constexpr UINT kMenuProfileResponsive = 1011;
     constexpr UINT kMenuProfileBalanced = 1012;
     constexpr UINT kMenuProfileBatterySaver = 1013;
+    constexpr UINT kMenuAppearanceAuto = 1020;
+    constexpr UINT kMenuAppearanceWindows = 1021;
+    constexpr UINT kMenuAppearanceSequoia = 1022;
+    constexpr UINT kMenuAppearanceTahoe = 1023;
+    constexpr UINT kMenuAppearanceGoldenGate = 1024;
+    constexpr UINT kMenuAppearanceLeopard = 1025;
     constexpr UINT kWdaExcludeFromCapture = 0x00000011;
     constexpr int kTopSafeAreaPx = 30;       // Keeps the user's macOS-style top bar clear.
     constexpr int kMinBlurLevel = 1;
@@ -109,6 +116,218 @@ namespace
         Balanced = 1,
         BatterySaver = 2
     };
+
+    enum class AppearanceProfile : DWORD
+    {
+        Auto = 0,
+        Windows11 = 1,
+        MacOSSequoia = 2,
+        MacOSTahoe = 3,
+        MacOSGoldenGate = 4,
+        MacOSLeopard = 5
+    };
+
+    enum class ResolvedAppearance : DWORD
+    {
+        Windows11 = 0,
+        Sequoia = 1,
+        Tahoe = 2,
+        GoldenGate = 3,
+        Leopard = 4
+    };
+
+    struct WacOSThemeState
+    {
+        bool settingsFound{};
+        ResolvedAppearance appearance{ ResolvedAppearance::Sequoia };
+    };
+
+    WacOSThemeState ReadWacOSThemeState() noexcept
+    {
+        try
+        {
+            wchar_t appData[32768]{};
+            const DWORD length = GetEnvironmentVariableW(L"APPDATA", appData, ARRAYSIZE(appData));
+            if (length == 0 || length >= ARRAYSIZE(appData))
+                return {};
+
+            std::filesystem::path settingsPath(std::wstring(appData, length));
+            settingsPath /= L"Shell";
+            settingsPath /= L"ajustes.txt";
+
+            std::ifstream input(settingsPath, std::ios::binary);
+            if (!input)
+                return {};
+
+            WacOSThemeState state{};
+            state.settingsFound = true;
+            bool liquidGlass = false;
+            bool goldenGate = false;
+            bool leopard = false;
+            std::string line;
+            bool firstLine = true;
+
+            while (std::getline(input, line))
+            {
+                if (firstLine && line.size() >= 3 &&
+                    static_cast<unsigned char>(line[0]) == 0xEF &&
+                    static_cast<unsigned char>(line[1]) == 0xBB &&
+                    static_cast<unsigned char>(line[2]) == 0xBF)
+                    line.erase(0, 3);
+                firstLine = false;
+
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                const size_t separator = line.find('=');
+                if (separator == std::string::npos)
+                    continue;
+
+                std::string key = line.substr(0, separator);
+                std::string value = line.substr(separator + 1);
+                const auto trim = [](std::string& value)
+                {
+                    const size_t first = value.find_first_not_of(" \t");
+                    if (first == std::string::npos)
+                    {
+                        value.clear();
+                        return;
+                    }
+                    const size_t last = value.find_last_not_of(" \t");
+                    value = value.substr(first, last - first + 1);
+                };
+                trim(key);
+                trim(value);
+                const bool enabled = !value.empty() && value.front() == '1';
+
+                if (key == "liquid_glass") liquidGlass = enabled;
+                else if (key == "golden_gate") goldenGate = enabled;
+                else if (key == "leopard") leopard = enabled;
+            }
+
+            // Match WacOS's own precedence: Leopard only when Liquid Glass is
+            // off, Golden Gate when both Liquid Glass and Golden Gate are on.
+            if (leopard && !liquidGlass)
+                state.appearance = ResolvedAppearance::Leopard;
+            else if (liquidGlass && goldenGate)
+                state.appearance = ResolvedAppearance::GoldenGate;
+            else if (liquidGlass)
+                state.appearance = ResolvedAppearance::Tahoe;
+            else
+                state.appearance = ResolvedAppearance::Sequoia;
+            return state;
+        }
+        catch (...)
+        {
+            return {};
+        }
+    }
+
+    AppearanceProfile LoadAppearanceProfile() noexcept
+    {
+        DWORD stored = static_cast<DWORD>(AppearanceProfile::Auto);
+        DWORD size = sizeof(stored);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\FocusGlass", L"AppearanceProfile",
+            RRF_RT_REG_DWORD, nullptr, &stored, &size) == ERROR_SUCCESS &&
+            stored <= static_cast<DWORD>(AppearanceProfile::MacOSLeopard))
+            return static_cast<AppearanceProfile>(stored);
+        return AppearanceProfile::Auto;
+    }
+
+    bool SaveAppearanceProfile(AppearanceProfile profile) noexcept
+    {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\FocusGlass", 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+            return false;
+
+        const DWORD stored = static_cast<DWORD>(profile);
+        const LONG result = RegSetValueExW(key, L"AppearanceProfile", 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&stored), sizeof(stored));
+        RegCloseKey(key);
+        return result == ERROR_SUCCESS;
+    }
+
+    ResolvedAppearance ResolveAppearance(AppearanceProfile profile, const WacOSThemeState& wacos) noexcept
+    {
+        switch (profile)
+        {
+        case AppearanceProfile::Windows11: return ResolvedAppearance::Windows11;
+        case AppearanceProfile::MacOSSequoia: return ResolvedAppearance::Sequoia;
+        case AppearanceProfile::MacOSTahoe: return ResolvedAppearance::Tahoe;
+        case AppearanceProfile::MacOSGoldenGate: return ResolvedAppearance::GoldenGate;
+        case AppearanceProfile::MacOSLeopard: return ResolvedAppearance::Leopard;
+        case AppearanceProfile::Auto:
+        default:
+            return wacos.settingsFound ? wacos.appearance : ResolvedAppearance::Windows11;
+        }
+    }
+
+    const wchar_t* GetAppearanceProfileName(AppearanceProfile profile) noexcept
+    {
+        switch (profile)
+        {
+        case AppearanceProfile::Windows11: return L"Windows 11";
+        case AppearanceProfile::MacOSSequoia: return L"macOS Sequoia";
+        case AppearanceProfile::MacOSTahoe: return L"macOS Tahoe";
+        case AppearanceProfile::MacOSGoldenGate: return L"macOS Golden Gate";
+        case AppearanceProfile::MacOSLeopard: return L"Mac OS X Leopard";
+        case AppearanceProfile::Auto:
+        default: return L"Auto (follow WacOS)";
+        }
+    }
+
+    const wchar_t* GetResolvedAppearanceName(ResolvedAppearance appearance) noexcept
+    {
+        switch (appearance)
+        {
+        case ResolvedAppearance::Sequoia: return L"macOS Sequoia";
+        case ResolvedAppearance::Tahoe: return L"macOS Tahoe";
+        case ResolvedAppearance::GoldenGate: return L"macOS Golden Gate";
+        case ResolvedAppearance::Leopard: return L"Mac OS X Leopard";
+        case ResolvedAppearance::Windows11:
+        default: return L"Windows 11";
+        }
+    }
+
+    focusglass::GlassTuning GetGlassTuning(ResolvedAppearance appearance) noexcept
+    {
+        focusglass::GlassTuning tuning{};
+        switch (appearance)
+        {
+        case ResolvedAppearance::Tahoe:
+            tuning.saturation = 1.28f;
+            tuning.tintStrength = 0.045f;
+            tuning.cornerRadius = 18.0f;
+            tuning.tint = { 0.70f, 0.78f, 0.88f, 1.0f };
+            break;
+        case ResolvedAppearance::GoldenGate:
+            tuning.saturation = 1.34f;
+            tuning.tintStrength = 0.055f;
+            tuning.cornerRadius = 20.0f;
+            tuning.tint = { 0.84f, 0.78f, 0.70f, 1.0f };
+            break;
+        case ResolvedAppearance::Leopard:
+            tuning.saturation = 1.02f;
+            tuning.tintStrength = 0.025f;
+            tuning.cornerRadius = 8.0f;
+            tuning.tint = { 0.64f, 0.76f, 0.94f, 1.0f };
+            break;
+        case ResolvedAppearance::Sequoia:
+            tuning.saturation = 1.07f;
+            tuning.tintStrength = 0.012f;
+            tuning.cornerRadius = 12.0f;
+            tuning.tint = { 0.78f, 0.83f, 0.90f, 1.0f };
+            break;
+        case ResolvedAppearance::Windows11:
+        default:
+            tuning.saturation = 1.0f;
+            tuning.tintStrength = 0.0f;
+            tuning.cornerRadius = 10.0f;
+            tuning.tint = { 1.0f, 1.0f, 1.0f, 1.0f };
+            break;
+        }
+        return tuning;
+    }
 
     constexpr UINT GetFrameIntervalMs(PerformanceProfile profile) noexcept
     {
@@ -205,6 +424,7 @@ namespace
     HWND g_overlayWindow = nullptr;
     std::atomic<bool> g_refreshMessagePending{ false };
     std::mutex g_logMutex;
+    UINT g_wacosThemeChangedMessage{};
 
     constexpr wchar_t kLatestReleaseApiUrl[] =
         L"https://api.github.com/repos/sayon-coder/macos-focus-blur/releases/latest";
