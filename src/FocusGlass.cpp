@@ -161,8 +161,8 @@ namespace
             if (!input)
                 return {};
 
-            const std::string settings(
-                std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+            const std::string settings{
+                std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
             WacOSThemeState state{};
             state.settingsFound = true;
             switch (focusglass::wacos::ParseThemeSettings(settings))
@@ -1814,6 +1814,9 @@ namespace
                 Log(L"One or more window event hooks could not be installed; using per-frame window detection.");
 
             AddTrayIcon();
+            const std::wstring initialAppearanceTip = std::wstring(L"FocusGlass - ") +
+                GetResolvedAppearanceName(m_resolvedAppearance) + L" appearance";
+            UpdateTrayTip(initialAppearanceTip.c_str());
             if (IsWinGetManagedInstall())
             {
                 Log(L"WinGet-managed installation detected. In-app updates are disabled; use winget upgrade --all.");
