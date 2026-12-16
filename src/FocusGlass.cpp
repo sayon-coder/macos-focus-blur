@@ -1797,6 +1797,11 @@ namespace
             m_monitor = GetPrimaryMonitor();
             m_blurMode = LoadBlurMode();
             m_performanceProfile = LoadPerformanceProfile();
+            m_appearanceProfile = LoadAppearanceProfile();
+            const WacOSThemeState initialWacOSTheme = ReadWacOSThemeState();
+            m_wacosEnvironmentDetected = initialWacOSTheme.settingsFound;
+            m_resolvedAppearance = ResolveAppearance(m_appearanceProfile, initialWacOSTheme);
+            g_wacosThemeChangedMessage = RegisterWindowMessageW(L"WacOSTemaMudou");
             RegisterHostWindow();
             RegisterOverlayWindow();
             RegisterSettingsWindowClass();
@@ -1815,6 +1820,8 @@ namespace
                 L"Ctrl+Alt+Down blur-decrease hotkey");
             RegisterAppHotKey(m_host, kHotkeyToggleBlurMode, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M',
                 L"Ctrl+Alt+M blur-mode toggle hotkey");
+            RegisterAppHotKey(m_host, kHotkeyToggleAppearance, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V',
+                L"Ctrl+Alt+V appearance-profile toggle hotkey");
 
             m_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                 nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -1886,6 +1893,12 @@ namespace
             }
             if (!self) return DefWindowProcW(hwnd, message, wParam, lParam);
 
+            if (g_wacosThemeChangedMessage != 0 && message == g_wacosThemeChangedMessage)
+            {
+                self->RefreshAppearanceFromWacOS();
+                return 0;
+            }
+
             switch (message)
             {
             case WM_HOTKEY:
@@ -1894,6 +1907,7 @@ namespace
                 else if (wParam == kHotkeyIncreaseBlur) self->AdjustBlur(+1);
                 else if (wParam == kHotkeyDecreaseBlur) self->AdjustBlur(-1);
                 else if (wParam == kHotkeyToggleBlurMode) self->ToggleBlurMode();
+                else if (wParam == kHotkeyToggleAppearance) self->ToggleAppearanceProfile();
                 return 0;
             case WM_COMMAND:
                 if (LOWORD(wParam) == kMenuToggle) self->Toggle();
@@ -1912,6 +1926,18 @@ namespace
                     self->SetPerformanceProfile(PerformanceProfile::Balanced);
                 else if (LOWORD(wParam) == kMenuProfileBatterySaver)
                     self->SetPerformanceProfile(PerformanceProfile::BatterySaver);
+                else if (LOWORD(wParam) == kMenuAppearanceAuto)
+                    self->SetAppearanceProfile(AppearanceProfile::Auto);
+                else if (LOWORD(wParam) == kMenuAppearanceWindows)
+                    self->SetAppearanceProfile(AppearanceProfile::Windows11);
+                else if (LOWORD(wParam) == kMenuAppearanceSequoia)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSSequoia);
+                else if (LOWORD(wParam) == kMenuAppearanceTahoe)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSTahoe);
+                else if (LOWORD(wParam) == kMenuAppearanceGoldenGate)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSGoldenGate);
+                else if (LOWORD(wParam) == kMenuAppearanceLeopard)
+                    self->SetAppearanceProfile(AppearanceProfile::MacOSLeopard);
                 return 0;
             case kTrayMessage:
                 if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) self->ShowTrayMenu();
@@ -2198,6 +2224,33 @@ namespace
             GetCursorPos(&point);
             HMENU menu = CreatePopupMenu();
             if (!menu) return;
+
+            HMENU appearanceMenu = CreatePopupMenu();
+            if (appearanceMenu)
+            {
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::Auto ? MF_CHECKED : 0),
+                    kMenuAppearanceAuto, L"Auto (follow WacOS)");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::Windows11 ? MF_CHECKED : 0),
+                    kMenuAppearanceWindows, L"Windows 11");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSSequoia ? MF_CHECKED : 0),
+                    kMenuAppearanceSequoia, L"macOS Sequoia");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSTahoe ? MF_CHECKED : 0),
+                    kMenuAppearanceTahoe, L"macOS Tahoe (Liquid Glass)");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSGoldenGate ? MF_CHECKED : 0),
+                    kMenuAppearanceGoldenGate, L"macOS Golden Gate (Liquid Glass)");
+                AppendMenuW(appearanceMenu, MF_STRING |
+                    (m_appearanceProfile == AppearanceProfile::MacOSLeopard ? MF_CHECKED : 0),
+                    kMenuAppearanceLeopard, L"Mac OS X Leopard (Aqua)");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(appearanceMenu),
+                    L"Appearance (Ctrl+Alt+V toggles Auto / Windows 11)");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
+
             HMENU blurModeMenu = CreatePopupMenu();
             if (blurModeMenu)
             {
@@ -2499,6 +2552,59 @@ catch {
                 RenderLatest();
         }
 
+        void SetAppearanceProfile(AppearanceProfile profile)
+        {
+            const WacOSThemeState wacos = ReadWacOSThemeState();
+            m_wacosEnvironmentDetected = wacos.settingsFound;
+            m_appearanceProfile = profile;
+            m_resolvedAppearance = ResolveAppearance(profile, wacos);
+            m_layoutDirty = true;
+            m_cachedForegroundWindow = nullptr;
+            m_lastRenderTick = 0;
+            if (!SaveAppearanceProfile(profile))
+                Log(L"Could not persist the selected appearance profile.");
+
+            const std::wstring status = std::wstring(L"FocusGlass - ") +
+                GetResolvedAppearanceName(m_resolvedAppearance) + L" appearance";
+            UpdateTrayTip(status.c_str());
+
+            const std::wstring notification = std::wstring(L"Appearance: ") +
+                GetResolvedAppearanceName(m_resolvedAppearance);
+            ShowBlurNotification(notification.c_str());
+            InvalidateSettingsWindow();
+            if (m_enabled)
+                RenderLatest();
+        }
+
+        void ToggleAppearanceProfile()
+        {
+            SetAppearanceProfile(m_appearanceProfile == AppearanceProfile::Windows11
+                ? AppearanceProfile::Auto
+                : AppearanceProfile::Windows11);
+        }
+
+        void RefreshAppearanceFromWacOS()
+        {
+            const WacOSThemeState wacos = ReadWacOSThemeState();
+            const bool environmentChanged = m_wacosEnvironmentDetected != wacos.settingsFound;
+            const ResolvedAppearance next = ResolveAppearance(m_appearanceProfile, wacos);
+            m_wacosEnvironmentDetected = wacos.settingsFound;
+            if (next == m_resolvedAppearance && !environmentChanged)
+                return;
+
+            m_resolvedAppearance = next;
+            m_layoutDirty = true;
+            m_cachedForegroundWindow = nullptr;
+            m_lastRenderTick = 0;
+            const std::wstring status = std::wstring(L"FocusGlass - ") +
+                GetResolvedAppearanceName(m_resolvedAppearance) + L" appearance";
+            UpdateTrayTip(status.c_str());
+            InvalidateSettingsWindow();
+            if (m_enabled)
+                RenderLatest();
+            Log(std::wstring(L"WacOS appearance changed: ") + GetResolvedAppearanceName(m_resolvedAppearance));
+        }
+
         void SetPerformanceProfile(PerformanceProfile profile)
         {
             if (m_performanceProfile == profile)
@@ -2792,13 +2898,14 @@ catch {
             {
                 if (overlapOnly)
                 {
-                    m_cachedLayout = BuildOverlapOnlyLayout(m_monitor);
+                    m_cachedLayout = BuildOverlapOnlyLayout(m_monitor, m_wacosEnvironmentDetected);
                     m_cachedForegroundWindow = nullptr;
                     m_cachedForegroundRect = RECT{};
                 }
                 else
                 {
-                    m_cachedLayout = BuildWindowLayout(m_overlay, foreground, foregroundRect, m_monitor);
+                    m_cachedLayout = BuildWindowLayout(
+                        m_overlay, foreground, foregroundRect, m_monitor, m_wacosEnvironmentDetected);
                     m_cachedForegroundWindow = foreground;
                     m_cachedForegroundRect = foregroundRect;
                 }
@@ -2846,8 +2953,9 @@ catch {
             try
             {
                 // The retained WGC frame keeps the source texture valid until CopyResource completes.
+                const focusglass::GlassTuning glassTuning = GetGlassTuning(m_resolvedAppearance);
                 m_compositor->Render(frame->texture.get(), m_monitor.bounds, layout.clearRegions,
-                    m_blurLevel->load(std::memory_order_relaxed), layout.blurRegions);
+                    m_blurLevel->load(std::memory_order_relaxed), layout.blurRegions, glassTuning);
                 m_lastRenderTick = GetTickCount64();
                 ShowWindow(m_overlay, SW_SHOWNOACTIVATE);
             }
@@ -3398,6 +3506,7 @@ catch {
             UnregisterHotKey(m_host, kHotkeyIncreaseBlur);
             UnregisterHotKey(m_host, kHotkeyDecreaseBlur);
             UnregisterHotKey(m_host, kHotkeyToggleBlurMode);
+            UnregisterHotKey(m_host, kHotkeyToggleAppearance);
             if (m_tray.hWnd) Shell_NotifyIconW(NIM_DELETE, &m_tray);
             if (m_settingsWindow) DestroyWindow(m_settingsWindow);
             if (m_ownedTrayIcon) DestroyIcon(m_ownedTrayIcon);
@@ -3428,6 +3537,9 @@ catch {
         BlurMode m_blurMode{ BlurMode::FullDesktop };
         BlurMode m_cachedBlurMode{ BlurMode::FullDesktop };
         PerformanceProfile m_performanceProfile{ PerformanceProfile::Balanced };
+        AppearanceProfile m_appearanceProfile{ AppearanceProfile::Auto };
+        ResolvedAppearance m_resolvedAppearance{ ResolvedAppearance::Windows11 };
+        bool m_wacosEnvironmentDetected{ false };
         ULONGLONG m_lastRenderTick{};
         bool m_layoutCacheEnabled{ false };
         bool m_layoutDirty{ true };
