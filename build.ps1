@@ -79,7 +79,7 @@ if (-not $testVisualStudioRoot) {
     $testVisualStudioRoot = $msbuild
     1..4 | ForEach-Object { $testVisualStudioRoot = Split-Path -Parent $testVisualStudioRoot }
 }
-Write-Host 'Running window-geometry regression tests.' -ForegroundColor Cyan
+Write-Host 'Running window-geometry and WacOS appearance regression tests.' -ForegroundColor Cyan
 & $testRunner -VisualStudioRoot $testVisualStudioRoot
 if ($LASTEXITCODE -ne 0) { throw "Window-geometry tests failed with exit code $LASTEXITCODE." }
 
