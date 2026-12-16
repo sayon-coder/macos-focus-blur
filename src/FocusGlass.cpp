@@ -1262,10 +1262,89 @@ namespace
     };
 
 
+    bool IsWacOSShellSurface(HWND hwnd) noexcept
+    {
+        if (!hwnd)
+            return false;
+
+        wchar_t className[128]{};
+        GetClassNameW(hwnd, className, ARRAYSIZE(className));
+        constexpr const wchar_t* kWacOSClasses[] = {
+            L"ShellDock", L"ShellBarraDeMenus", L"ShellBarraVidro",
+            L"ShellCentral", L"ShellCentralFundo", L"ShellCentralVeu",
+            L"ShellCentralGaleria", L"ShellCentralGaleriaFundo",
+            L"ShellSpotlight", L"ShellSpotlightFundo",
+            L"ShellNotificacoes", L"ShellNotificacoesFundo",
+            L"ShellNotificacoesVeu", L"ShellBanner",
+            L"ShellIlha", L"ShellIlhaFundo", L"ShellIlhaArrasto",
+            L"ShellDockArrasto", L"WacOSDockPrevia",
+            L"MenuTahoePopup", L"MenuTestePopup", L"ShellMenuMac",
+            L"ShellDonoDosMenus", L"ShellMesaDono"
+        };
+        return std::any_of(std::begin(kWacOSClasses), std::end(kWacOSClasses),
+            [className](const wchar_t* candidate) { return wcscmp(className, candidate) == 0; });
+    }
+
+    bool IsWacOSMenuBarSurface(HWND hwnd) noexcept
+    {
+        if (!hwnd)
+            return false;
+        wchar_t className[128]{};
+        GetClassNameW(hwnd, className, ARRAYSIZE(className));
+        return wcscmp(className, L"ShellBarraDeMenus") == 0 ||
+            wcscmp(className, L"ShellBarraVidro") == 0;
+    }
+
+    struct WacOSSurfaceContext
+    {
+        std::vector<RECT>* regions{};
+        RECT monitorBounds{};
+        bool menuBarVisible{};
+        bool overflow{};
+    };
+
+    BOOL CALLBACK EnumWacOSShellSurfaces(HWND hwnd, LPARAM parameter)
+    {
+        auto* context = reinterpret_cast<WacOSSurfaceContext*>(parameter);
+        if (!context || !context->regions || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+            !IsWacOSShellSurface(hwnd))
+            return TRUE;
+
+        if (IsWacOSMenuBarSurface(hwnd))
+            context->menuBarVisible = true;
+
+        RECT bounds{};
+        RECT clipped{};
+        if (!GetVisibleFrameBounds(hwnd, bounds) ||
+            !IntersectRect(&clipped, &bounds, &context->monitorBounds))
+            return TRUE;
+        if (clipped.right <= clipped.left || clipped.bottom <= clipped.top)
+            return TRUE;
+
+        if (context->regions->size() >= kMaxOverlapRegions)
+        {
+            context->overflow = true;
+            return FALSE;
+        }
+        context->regions->push_back(clipped);
+        return TRUE;
+    }
+
+    bool AppendWacOSShellSurfaces(std::vector<RECT>& regions, const MonitorInfo& monitor)
+    {
+        WacOSSurfaceContext context{ &regions, monitor.bounds, false, false };
+        EnumWindows(EnumWacOSShellSurfaces, reinterpret_cast<LPARAM>(&context));
+        return context.menuBarVisible && !context.overflow;
+    }
+
     bool IsTransientForegroundSurface(HWND hwnd) noexcept
     {
         if (!hwnd)
             return false;
+
+        // WacOS popovers and shell surfaces are transient UI, not app windows.
+        if (IsWacOSShellSurface(hwnd))
+            return true;
 
         // Tool windows and owned windows are transient surfaces (menus, flyouts,
         // utility popups). Their background should be blurred across the display,
@@ -1320,6 +1399,7 @@ namespace
     struct ProtectedSurfaceContext
     {
         std::vector<RECT>* regions{};
+        bool wacosMenuBarVisible{};
     };
 
     BOOL CALLBACK EnumProtectedTransientSurfaces(HWND hwnd, LPARAM parameter)
@@ -1340,9 +1420,10 @@ namespace
         const bool utilitySurface =
             (extendedStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 ||
             GetWindow(hwnd, GW_OWNER) != nullptr;
-        const bool customDockSurface =
-            wcscmp(className, L"WindhawkMacIslandDockPanel") == 0;
-        if (!utilitySurface && !customDockSurface && !IsTransientForegroundSurface(hwnd))
+        const bool wacosSurface = IsWacOSShellSurface(hwnd);
+        if (wacosSurface && IsWacOSMenuBarSurface(hwnd))
+            context->wacosMenuBarVisible = true;
+        if (!utilitySurface && !wacosSurface && !IsTransientForegroundSurface(hwnd))
             return TRUE;
 
         RECT rect{};
@@ -1361,7 +1442,7 @@ namespace
     }
 
     WindowLayout BuildWindowLayout(HWND overlayWindow, HWND foreground, const RECT& foregroundRect,
-        const MonitorInfo& monitor)
+        const MonitorInfo& monitor, bool wacosEnvironmentDetected)
     {
         WindowLayout layout;
         std::vector<TopLevelWindowRecord> windows;
@@ -1436,9 +1517,14 @@ namespace
             return TRUE;
         }, reinterpret_cast<LPARAM>(&taskbarContext));
 
-        // Preserve the user's custom macOS-style menu bar near the top edge.
-        layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
-            monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        // WacOS can position its menu bar at the top or bottom. Protect the
+        // actual visible shell windows instead of assuming a fixed top strip.
+        const bool wacosMenuBarVisible = AppendWacOSShellSurfaces(layout.clearRegions, monitor);
+        if (!wacosMenuBarVisible && !wacosEnvironmentDetected)
+        {
+            layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
+                monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        }
 
         // Fixed-size GPU mask buffers must never silently truncate sharp regions.
         if (layout.clearRegions.size() > kMaxOverlapRegions + 1)
@@ -1452,7 +1538,7 @@ namespace
         return layout;
     }
 
-    WindowLayout BuildOverlapOnlyLayout(const MonitorInfo& monitor)
+    WindowLayout BuildOverlapOnlyLayout(const MonitorInfo& monitor, bool wacosEnvironmentDetected)
     {
         WindowLayout layout;
         std::vector<TopLevelWindowRecord> windows;
@@ -1463,11 +1549,6 @@ namespace
             [&monitor](TopLevelWindowRecord& window)
             {
                 if (IsTransientForegroundSurface(window.hwnd))
-                    return true;
-
-                wchar_t className[128]{};
-                GetClassNameW(window.hwnd, className, ARRAYSIZE(className));
-                if (wcscmp(className, L"WindhawkMacIslandDockPanel") == 0)
                     return true;
 
                 RECT clipped{};
@@ -1580,7 +1661,7 @@ namespace
 
         // Keep owned dialogs, utility windows and Windows shell flyouts sharp.
         // A single EnumWindows pass avoids rescanning the desktop once per app window.
-        ProtectedSurfaceContext protectedContext{ &layout.clearRegions };
+        ProtectedSurfaceContext protectedContext{ &layout.clearRegions, false };
         EnumWindows(EnumProtectedTransientSurfaces, reinterpret_cast<LPARAM>(&protectedContext));
         if (layout.clearRegions.size() > kMaxOverlapRegions)
         {
@@ -1606,8 +1687,14 @@ namespace
             return TRUE;
         }, reinterpret_cast<LPARAM>(&taskbarContext));
 
-        layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
-            monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        // WacOS menu bars can be bottom-docked. Their real window rectangles
+        // are already in the protected-surface mask above; do not reserve the
+        // top of the screen when the WacOS settings file is present.
+        if (!protectedContext.wacosMenuBarVisible && !wacosEnvironmentDetected)
+        {
+            layout.clearRegions.push_back(RECT{ monitor.bounds.left, monitor.bounds.top,
+                monitor.bounds.right, std::min(monitor.bounds.bottom, monitor.bounds.top + kTopSafeAreaPx) });
+        }
 
         if (layout.clearRegions.size() > kMaxOverlapRegions)
         {
