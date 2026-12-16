@@ -19,6 +19,16 @@
 
 namespace focusglass
 {
+    // Appearance tuning is deliberately small and platform-neutral: FocusGlass
+    // owns the blur, while the active desktop shell selects a subtle material.
+    struct GlassTuning
+    {
+        float saturation{ 1.0f };
+        float tintStrength{ 0.0f };
+        float cornerRadius{ 10.0f };
+        std::array<float, 4> tint{ 1.0f, 1.0f, 1.0f, 1.0f };
+    };
+
     namespace detail
     {
         inline void CheckHresult(HRESULT hr, const char* expression)
@@ -61,7 +71,8 @@ namespace focusglass
 
         void Render(ID3D11Texture2D* capturedFrame, const RECT& monitorBounds,
             const std::vector<RECT>& clearRegions, int blurLevel,
-            const std::vector<RECT>& blurRegions = {})
+            const std::vector<RECT>& blurRegions = {},
+            const GlassTuning& glassTuning = GlassTuning{})
         {
             if (!capturedFrame || clearRegions.empty())
                 return;
@@ -84,8 +95,13 @@ namespace focusglass
             CompositeConstants composite{};
             composite.outputParams[0] = static_cast<float>(m_outputWidth);
             composite.outputParams[1] = static_cast<float>(m_outputHeight);
-            composite.outputParams[2] = 0.93f; // Keep the restrained backdrop brightness from v0.1.x.
-            composite.outputParams[3] = 10.0f;  // Rounded foreground cutout corner radius.
+            composite.outputParams[2] = 0.93f; // Restrained backdrop brightness.
+            composite.outputParams[3] = std::clamp(glassTuning.cornerRadius, 0.0f, 32.0f);
+
+            composite.appearanceParams[0] = std::clamp(glassTuning.saturation, 0.0f, 2.0f);
+            composite.appearanceParams[1] = std::clamp(glassTuning.tintStrength, 0.0f, 0.20f);
+            for (size_t i = 0; i < glassTuning.tint.size(); ++i)
+                composite.appearanceTint[i] = std::clamp(glassTuning.tint[i], 0.0f, 1.0f);
             const bool overlapOnly = !blurRegions.empty();
             composite.overlapOnly = overlapOnly ? 1U : 0U;
 
@@ -202,6 +218,8 @@ namespace focusglass
             UINT overlapOnly{};
             float blurPadding[2]{};
             std::array<std::array<float, 4>, kMaxBlurRects> blurRects{};
+            float appearanceParams[4]{ 1.0f, 0.0f, 0.0f, 0.0f };
+            std::array<float, 4> appearanceTint{ 1.0f, 1.0f, 1.0f, 1.0f };
         };
 
         static std::array<float, 4> ToLocalRect(const RECT& rect, const RECT& monitor)
@@ -345,6 +363,8 @@ cbuffer CompositeParams : register(b0)
     uint overlapOnly;
     float2 compositeBlurPadding;
     float4 blurRects[128];
+    float4 appearanceParams; // saturation, tint strength, reserved, reserved
+    float4 appearanceTint;
 };
 
 float RoundedRectDistance(float2 samplePosition, float4 boundsRect, float radius)
@@ -407,6 +427,11 @@ float4 PSComposite(VertexOutput input) : SV_TARGET
         color.rgb *= (1.0 - shadow);
     }
 
+    // Apply a restrained shell-specific material after blur. This is not a
+    // copied WacOS effect; it only adapts saturation/tint to the chosen profile.
+    float luminance = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
+    color.rgb = lerp(luminance.xxx, color.rgb, max(0.0, appearanceParams.x));
+    color.rgb = lerp(color.rgb, appearanceTint.rgb, saturate(appearanceParams.y));
     color.rgb *= outputParams.z;
     return float4(color.rgb, 1.0);
 }
